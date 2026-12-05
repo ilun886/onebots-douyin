@@ -13,8 +13,8 @@
 
 1. 在 OneBots 的「待办」里，用目标抖音账号扫码登录。该账号使用自己的登录目录。填写 `senderUid`，即 OneBots 中的抖音用户内部 UID。它与主页显示的 `publicId` 是两个字段。
 2. 在服务器终端执行 `docker compose exec onebots douyin-web login`。命令会在持久卷的 `douyin-web/login.png` 更新登录界面。通过已有的私有文件通道查看该图片，在抖音 App 扫码并确认。登录窗口等待约三分钟，结束时会清除图片。如抖音要求在网页里操作额外验证，需要通过服务器的可交互浏览器完成。
-3. 填写群名、OneBots 获取的稳定群会话 ID，以及群中新近的一条唯一纯文字。标记用于对照网页中实际选中的群页，须能在该群打开时的消息列表找到。
-4. 运行 `docker compose exec onebots douyin-web check-group`。核对成功后，把 `enabled` 改为 `true`。仅指定账号会收到该群事件并发送回复。其他账号在这个群的回复会拦截，个人账号的其他会话也不会交给 AstrBot。
+3. 填写群名、OneBots 获取的稳定群会话 ID，以及群中新近的一条唯一纯文字。标记用于对照网页中实际选中的群页，初始校验时须能在该群打开时的消息列表找到；群聊推进后也会结合 `im-state.sqlite` 中该群近期消息做动态锚点核对。
+4. 运行 `docker compose exec onebots douyin-web check-group`。核对成功后，把 `enabled` 改为 `true`（建议写入临时文件后通过 `mv` 原子替换 `douyin-web-route.json`）。仅指定账号会收到该群事件并发送回复。其他账号在这个群的回复会拦截，个人账号的其他会话也不会交给 AstrBot。
 
 `douyin-web status` 可检查浏览器登录身份。两个账号参与过群测试时，用另一个群成员账号核对送达。抖音返回 `7523` 或可见性受限时，路由会返回失败。未拿到明确回执时会返回结果未知，程序不会自动重发。
 

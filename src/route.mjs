@@ -8,8 +8,13 @@ export { isolatedAccountDir } from './adapter-patch.mjs';
 let sending = false;
 
 export async function allowIncoming(account, thread, isGroup) {
-    const settings = await readRoute();
-    return permitsMessage(settings, account, isGroup ? thread : null);
+    try {
+        const settings = await readRoute();
+        return permitsMessage(settings, account, isGroup ? thread : null);
+    } catch (error) {
+        console.warn('[douyin-web] Incoming route check failed:', error?.message || error);
+        return false;
+    }
 }
 
 export function permitsMessage(settings, account, thread) {
@@ -31,12 +36,19 @@ export async function trySendGroupText(account, thread, message) {
     let receipts;
     try {
         receipts = openReceipts(route);
+        const anchors = receipts.recentAnchors();
         browser = await launchProfile();
         const page = browser.pages()[0] ?? await browser.newPage();
-        const submittedAt = await submitText(page, route, text);
+        let baseline;
+        const submittedAt = await submitText(page, route, text, {
+            anchors,
+            beforeClick: () => {
+                baseline = receipts.snapshot();
+            },
+        });
         const deadline = Date.now() + 10000;
         do {
-            const result = receipts.find(text, submittedAt);
+            const result = receipts.find(text, submittedAt, baseline);
             if (result.state === 'restricted') throw new Error('group_visibility_restricted');
             if (result.state === 'accepted') return result.id;
             await sleep(500);

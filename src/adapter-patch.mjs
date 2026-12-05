@@ -25,8 +25,12 @@ export function patchAdapter(file, source, version, routeUrl) {
             '        const client = createClient({ dataDir, autoLoad: false });',
         ].join('\n')).replace(RECEIVE_MESSAGE, [
             '    sdk.on("message", async event => {',
-            '        if (await allowIncoming(String(accountId), String(event.threadId), event.isGroup)) {',
-            '            return account.dispatchAwaited(projectDouyinMessage(event, projection()));',
+            '        try {',
+            '            if (await allowIncoming(String(accountId), String(event.threadId ?? ""), Boolean(event.isGroup))) {',
+            '                await account.dispatchAwaited(projectDouyinMessage(event, projection()));',
+            '            }',
+            '        } catch (error) {',
+            '            console.warn("[douyin-web] Incoming message handler failed:", error?.message || error);',
             '        }',
             '    });',
         ].join('\n'));

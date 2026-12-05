@@ -1,8 +1,16 @@
+export function normalizeText(value) {
+    return value.replace(/\u00A0/g, ' ').trim();
+}
+
 export function classifyText(message) {
-    const text = message?.length === 1 && message[0]?.type === 'text'
+    const raw = Array.isArray(message) && message.length === 1 && message[0]?.type === 'text'
         ? message[0].data?.text
         : undefined;
-    if (typeof text !== 'string' || !text.trim() || text.length > 500 || /[\r\n]/.test(text)) {
+    if (typeof raw !== 'string' || /[\r\n]/.test(raw)) {
+        throw new Error('cloud_group_requires_single_text_segment');
+    }
+    const text = normalizeText(raw);
+    if (!text || text.length > 500) {
         throw new Error('cloud_group_requires_single_text_segment');
     }
     return text;
