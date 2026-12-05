@@ -1,0 +1,26 @@
+name: Verify cloud sender
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: docker build --tag onebots-douyin:ci .
+      - run: docker run --rm --network none --entrypoint douyin-web onebots-douyin:ci smoke
+      - run: >
+          docker run --rm --network none --user node
+          --volume "${{ github.workspace }}/test:/opt/onebots-douyin/test:ro"
+          --entrypoint npm onebots-douyin:ci run test:browser

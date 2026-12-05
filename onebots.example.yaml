@@ -1,0 +1,19 @@
+# Replace the WebSocket URL and token before use.
+# The account alias must match DOUYIN_ISOLATED_ACCOUNT.
+douyin.personal:
+  account_id: personal
+  login_method: qr
+  login_timeout_seconds: 900
+  onebot.v11:
+    access_token: replace-with-your-token
+    use_http: false
+    use_ws: false
+    ws_reverse:
+      - ws://127.0.0.1:6200/ws
+
+plugins:
+  adapters:
+    - douyin
+  protocols:
+    - onebot-v11
+  applications: []

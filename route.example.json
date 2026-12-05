@@ -1,0 +1,10 @@
+{
+  "enabled": false,
+  "account": "personal",
+  "accountName": "你的抖音昵称",
+  "publicId": "你的抖音号",
+  "senderUid": "0",
+  "group": "测试群",
+  "thread": "从 OneBots 获取群会话 ID",
+  "groupMarker": "群内近期已有的一条唯一纯文字"
+}

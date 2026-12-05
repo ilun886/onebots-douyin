@@ -1,0 +1,13 @@
+services:
+  onebots:
+    build: .
+    image: onebots-douyin:local
+    network_mode: host
+    command: ["serve", "--data-dir", "/data", "--host", "127.0.0.1", "--port", "${ONEBOTS_MANAGEMENT_PORT:-6727}"]
+    init: true
+    restart: unless-stopped
+    shm_size: 256m
+    environment:
+      DOUYIN_ISOLATED_ACCOUNT: ${DOUYIN_ISOLATED_ACCOUNT:-personal}
+    volumes:
+      - ${ONEBOTS_DATA_DIR:-./data}:/data

@@ -1,0 +1,12 @@
+{
+  "name": "onebots-douyin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:browser": "node test/browser-smoke.mjs"
+  },
+  "dependencies": { "playwright-core": "1.65.2" }
+}

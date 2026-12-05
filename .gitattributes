@@ -1,0 +1,3 @@
+* text=auto
+bin/douyin-web text eol=lf
+Dockerfile text eol=lf

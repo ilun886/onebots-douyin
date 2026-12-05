@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+!.env.example
+data/
+state/
+browser-profile/
+*.db
+*.sqlite*
+*.png
+*.log
+config.local.*

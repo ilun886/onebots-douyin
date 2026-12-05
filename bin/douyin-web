@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+if [ "$(id -u)" = 0 ]; then
+    exec su-exec node:node env HOME=/home/node USER=node LOGNAME=node \
+        node /opt/onebots-douyin/src/cli.mjs "$@"
+fi
+exec node /opt/onebots-douyin/src/cli.mjs "$@"
