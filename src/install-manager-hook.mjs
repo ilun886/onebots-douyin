@@ -21,8 +21,9 @@ const withAlias = replaceOnce(
     environmentSource,
     '    result.NODE_ENV = "production";',
     '    result.NODE_ENV = "production";\n' +
-        '    if (process.env.DOUYIN_ISOLATED_ACCOUNT !== undefined)\n' +
-        '        result.DOUYIN_ISOLATED_ACCOUNT = process.env.DOUYIN_ISOLATED_ACCOUNT;',
+        '    for (const key of ["HOME", "DOUYIN_ISOLATED_ACCOUNT", "DOUYIN_DATA_ROOT", "DOUYIN_CHROMIUM"]) {\n' +
+        '        if (process.env[key] !== undefined) result[key] = process.env[key];\n' +
+        '    }',
 );
 await writeFile(driver, withLoader);
 await writeFile(environment, withAlias);
