@@ -6,9 +6,10 @@ import { test } from 'node:test';
 import { basename, join } from 'node:path';
 
 import { isolatedAccountDir, patchAdapter } from '../src/adapter-patch.mjs';
+import { decodeOutgoingImage } from '../src/image.mjs';
 import { classifyReceipt, openReceipts } from '../src/receipt.mjs';
 import { classifyText } from '../src/text.mjs';
-import { permitsMessage } from '../src/route.mjs';
+import { applyOutgoingPrefix, buildSelfEchoEvent, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, withTimeout } from '../src/route.mjs';
 
 process.env.DOUYIN_ISOLATED_ACCOUNT = 'personal';
 
@@ -33,7 +34,7 @@ test('routing hooks reject unsupported adapters and unexpected source', () => {
     assert.throws(() => patchAdapter('adapter.js', '', '1.0.2', 'file:///route.mjs'), /Unsupported/);
     assert.throws(() => patchAdapter('adapter.js', '', '1.0.1', 'file:///route.mjs'), /Unexpected/);
     const patched = patchAdapter('adapter.js', '    async sendMessage(uin, params) {\n}', '1.0.1', 'file:///route.mjs');
-    assert.match(patched, /await trySendGroupText/);
+    assert.match(patched, /await trySendGroupMessage/);
 });
 
 test('cloud sending accepts one short plain-text segment', () => {
@@ -45,6 +46,30 @@ test('cloud sending accepts one short plain-text segment', () => {
     assert.throws(() => classifyText([text('x'.repeat(501))]));
     assert.throws(() => classifyText([text(''), { type: 'image' }]));
     assert.throws(() => classifyText('你好'));
+});
+
+test('outbound image validation accepts JPG and PNG and identifies GIF conversion inputs', () => {
+    const image = buffer => ({ data: { file: `base64://${buffer.toString('base64')}` } });
+    const jpg = Buffer.from([255, 216, 255]);
+    assert.deepEqual(decodeOutgoingImage(image(jpg)), {
+        name: 'onebots-image.jpg', mimeType: 'image/jpeg', buffer: jpg,
+    });
+    const png = Buffer.alloc(5_000_001);
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png);
+    assert.equal(decodeOutgoingImage(image(png.subarray(0, 5_000_000))).buffer.length, 5_000_000);
+    assert.throws(() => decodeOutgoingImage(image(png)), /cloud_group_image_too_large/);
+    assert.throws(() => decodeOutgoingImage(image(Buffer.from('RIFF0000WEBP'))),
+        /cloud_group_image_format_unsupported/);
+    const gif = Buffer.from(
+        'R0lGODlhAgACAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAFAAAACwAAAAAAgACAAAIBgABCAQQEAAh+QQBFAABACwAAAAAAgACAIEAAP8AAAAAAAAAAAAIBgABCAQQEAA7',
+        'base64',
+    );
+    const largeGif = Buffer.concat([gif, Buffer.alloc(5_000_001 - gif.length)]);
+    const isolated = decodeOutgoingImage(image(largeGif));
+    assert.equal(isolated.mimeType, 'image/gif');
+    assert.ok(isolated.buffer.length < gif.length);
+    assert.equal(isolated.buffer.at(-1), 0x3b);
+    assert.throws(() => decodeOutgoingImage(image(gif.subarray(0, 20))), /cloud_group_gif_invalid/);
 });
 
 test('a local message or a restricted receipt is never reported as delivered', () => {
@@ -125,6 +150,19 @@ test('receipt baseline handles clock skew, skips malformed rows and extracts rec
                     ...base, msgId: '104', content: JSON.stringify({ text: '  测试\u00A0 ' }),
                 }));
                 assert.deepEqual(receipts.find('测试', 100000, baseline), { state: 'accepted', id: '104' });
+
+                const digest = '5d41402abc4b2a76b9719d911017c592';
+                const image = { ...base, msgType: 27, content: JSON.stringify({ resource_url: { md5: digest } }) };
+                insert.run('ours', 101000, JSON.stringify({ ...image, msgId: '105' }));
+                insert.run('other', 102000, JSON.stringify({ ...image, msgId: '106' }));
+                const imageBaseline = receipts.snapshot();
+                assert.deepEqual(receipts.findImage(digest, 102000, imageBaseline), { state: 'unknown' });
+                insert.run('ours', 102500, JSON.stringify({ ...image, msgId: '107',
+                    ext: { im_callback_status_code: '7523' } }));
+                assert.deepEqual(receipts.findImage(digest, 102000, imageBaseline), { state: 'restricted' });
+                const restrictedBaseline = receipts.snapshot();
+                insert.run('ours', 103000, JSON.stringify({ ...image, msgId: '108' }));
+                assert.deepEqual(receipts.findImage(digest, 103000, restrictedBaseline), { state: 'accepted', id: '108' });
             } finally {
                 receipts.close();
             }
@@ -134,4 +172,85 @@ test('receipt baseline handles clock skew, skips malformed rows and extracts rec
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test('private whitelist only permits configured private peers and blocks others', () => {
+    const route = {
+        enabled: true,
+        account: 'personal',
+        thread: 'group-a',
+        privatePeers: [
+            { peerUid: '102', thread: '0:1:101:102', name: '测试好友' },
+        ],
+    };
+    assert.equal(permitsMessage(route, 'personal', '0:1:101:102', 'private', '102'), true);
+    assert.equal(permitsMessage(route, 'personal', null, 'private', '102'), true);
+    assert.equal(permitsMessage(route, 'personal', '0:1:101:999999', 'private', '999999'), false);
+    assert.equal(permitsMessage(route, 'personal', null, 'private', '999999'), false);
+    assert.equal(permitsMessage(route, 'old', null, 'private', '102'), false);
+    assert.equal(permitsMessage(route, 'old', null, 'private', '999999'), true);
+});
+
+test('self-echo tracker prevents loops on bot-sent and in-flight messages and builds valid events', () => {
+    const tracker = createSelfEchoTracker();
+    const token = tracker.markInFlight('group-a', '你好呀', 1000);
+    // In-flight bot message arrives before receipt returns: must be suppressed and consume the token.
+    assert.equal(tracker.acceptSelfMessage('group-a', '9001', '你好呀', '', 1200), null);
+    // Same msgId again is still suppressed.
+    assert.equal(tracker.acceptSelfMessage('group-a', '9001', '你好呀', '', 1300), null);
+    // User manually types the same text afterwards with a new msgId: must be accepted!
+    assert.equal(tracker.acceptSelfMessage('group-a', '9002', '你好呀', '', 1400), '你好呀');
+    // Explicitly recorded bot msgId is never echoed.
+    tracker.markBotSent('9003', token);
+    assert.equal(tracker.acceptSelfMessage('group-a', '9003', '机器人回复', '', 1500), null);
+    // Optional prefix filtering works when configured.
+    assert.equal(tracker.acceptSelfMessage('group-a', '9004', '普通话', '.', 1600), null);
+    assert.equal(tracker.acceptSelfMessage('group-a', '9005', '. 问个事', '.', 1700), '问个事');
+
+    const proj = { botId: 'bot-1', createId: value => `id:${value}` };
+    const groupEvent = buildSelfEchoEvent(
+        { kind: 'group', thread: '1001', name: '测试群' },
+        { id: '9002', text: '你好呀', createTime: 1400 },
+        { senderUid: '102', senderName: '测试账号（本人）' },
+        proj,
+    );
+    assert.equal(groupEvent.message_type, 'group');
+    assert.equal(groupEvent.scene_id, 'id:1001');
+    assert.equal(groupEvent.sender.id, 'id:102');
+
+    const privateEvent = buildSelfEchoEvent(
+        { kind: 'private', thread: '0:1:self:102', peerUid: '102', name: '测试好友' },
+        { id: '9006', text: '私聊一句', createTime: 1800 },
+        { senderUid: '102', senderName: '测试账号（本人）' },
+        proj,
+    );
+    assert.equal(privateEvent.message_type, 'private');
+    assert.equal(privateEvent.scene_id, 'id:102');
+    assert.equal(privateEvent.sender.id, 'id:102');
+});
+
+test('trigger keyword matcher handles @测试机器人, @备用称呼, full-width ＠ and native mentions', () => {
+    const keywords = ['@测试机器人', '@备用称呼'];
+    assert.equal(matchesTriggerKeywords('普通聊天不触发', keywords, false), false);
+    assert.equal(matchesTriggerKeywords('@测试机器人 在吗', keywords, false), true);
+    assert.equal(matchesTriggerKeywords('你好 @备用称呼 帮我看看', keywords, false), true);
+    assert.equal(matchesTriggerKeywords('＠测试机器人 晚上好', keywords, false), true);
+    assert.equal(matchesTriggerKeywords('＠备用称呼', keywords, false), true);
+    assert.equal(matchesTriggerKeywords('无关键字但是原生艾特', keywords, true), true);
+    assert.equal(matchesTriggerKeywords('任意消息', [], false), true);
+});
+
+test('applyOutgoingPrefix prepends configured AI tag without duplicating it', () => {
+    assert.equal(applyOutgoingPrefix('你好呀', '（助手）'), '（助手）你好呀');
+    assert.equal(applyOutgoingPrefix('（助手）你好呀', '（助手）'), '（助手）你好呀');
+    assert.equal(applyOutgoingPrefix('你好呀', ''), '你好呀');
+    assert.equal(applyOutgoingPrefix('你好呀', '  （助手）\n '), '（助手）你好呀');
+});
+
+test('withTimeout resolves fast promises and rejects hung promises with label', async () => {
+    assert.equal(await withTimeout(Promise.resolve('ok'), 200, 'never'), 'ok');
+    await assert.rejects(
+        () => withTimeout(new Promise(() => {}), 30, 'browser_submit_timeout'),
+        /browser_submit_timeout/,
+    );
 });

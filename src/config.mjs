@@ -21,6 +21,72 @@ export function assertBrowserAccount(route) {
     }
 }
 
+export function normalizeTriggerKeywords(rawKeywords) {
+    if (!Array.isArray(rawKeywords)) return [];
+    const seen = new Set();
+    const keywords = [];
+    for (const item of rawKeywords) {
+        if (typeof item !== 'string') continue;
+        const normalized = item.replace(/＠/g, '@').trim();
+        if (!normalized || seen.has(normalized)) continue;
+        seen.add(normalized);
+        keywords.push(normalized);
+    }
+    return keywords;
+}
+
+function normalizePrivatePeers(rawPeers) {
+    if (!Array.isArray(rawPeers)) return [];
+    const peers = [];
+    for (const item of rawPeers) {
+        if (!item || typeof item !== 'object') continue;
+        const peerUid = typeof item.peerUid === 'string' ? item.peerUid.trim() : '';
+        const thread = typeof item.thread === 'string' ? item.thread.trim() : '';
+        const name = typeof item.name === 'string' ? item.name.trim() : '';
+        const marker = typeof item.marker === 'string' ? item.marker.trim() : '';
+        const requireTrigger = item.requireTrigger !== false;
+        if (!/^\d+$/.test(peerUid) || !thread || !name) continue;
+        peers.push({ peerUid, thread, name, marker, requireTrigger });
+    }
+    return peers;
+}
+
+function normalizeSelfEcho(raw) {
+    if (!raw || typeof raw !== 'object' || raw.enabled !== true) {
+        return { enabled: false, senderUid: '', senderName: '', prefix: '' };
+    }
+    const senderUid = typeof raw.senderUid === 'string' && /^\d+$/.test(raw.senderUid.trim())
+        ? raw.senderUid.trim() : '';
+    const senderName = typeof raw.senderName === 'string' && raw.senderName.trim()
+        ? raw.senderName.trim() : '本人';
+    const prefix = typeof raw.prefix === 'string' ? raw.prefix : '';
+    return { enabled: true, senderUid, senderName, prefix };
+}
+
+export function listAllowedTargets(settings) {
+    if (!settings || settings.enabled !== true) return [];
+    const targets = [];
+    if (typeof settings.thread === 'string' && settings.thread.trim()) {
+        targets.push({
+            kind: 'group',
+            thread: settings.thread.trim(),
+            name: typeof settings.group === 'string' ? settings.group.trim() : '',
+            marker: typeof settings.groupMarker === 'string' ? settings.groupMarker.trim() : '',
+        });
+    }
+    for (const peer of normalizePrivatePeers(settings.privatePeers)) {
+        targets.push({
+            kind: 'private',
+            thread: peer.thread,
+            peerUid: peer.peerUid,
+            name: peer.name,
+            marker: peer.marker,
+            requireTrigger: peer.requireTrigger,
+        });
+    }
+    return targets;
+}
+
 export function requireRoute(route) {
     assertBrowserAccount(route);
     if (!/^[A-Za-z0-9_-]+$/.test(isolatedAlias()) || route.account !== isolatedAlias()
@@ -29,8 +95,18 @@ export function requireRoute(route) {
         || typeof route.thread !== 'string' || !route.thread.trim()) {
         throw new Error('Set the isolated account, sender UID, group name, thread ID and group marker');
     }
+    const privatePeers = normalizePrivatePeers(route.privatePeers);
+    const selfEcho = normalizeSelfEcho(route.selfEcho);
+    const triggerKeywords = normalizeTriggerKeywords(route.triggerKeywords);
+    const outgoingPrefix = typeof route.outgoingPrefix === 'string'
+        ? route.outgoingPrefix.replace(/[\r\n]/g, '').trim() : '';
     return {
         ...route,
+        privatePeers,
+        selfEcho,
+        triggerKeywords,
+        outgoingPrefix,
+        targets: listAllowedTargets({ ...route, privatePeers }),
         receiptDb: join(dataRoot, 'data', 'douyin', 'isolated', route.account,
             'accounts', route.senderUid, 'im-state.sqlite'),
     };
