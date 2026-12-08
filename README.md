@@ -1,6 +1,6 @@
 # OneBots 抖音云端发送
 
-在一个 OneBots 容器里运行抖音接收和 Chromium 网页发送，AstrBot 负责生成回复。当前支持一个独立抖音账号、一个指定群和单条纯文字。固定的 OneBots 镜像与 `@onebots/adapter-douyin` 1.0.1 配套。派生镜像为网关注册加载器，运行时加载适配器补丁，持久卷里的适配器文件不变。
+在一个 OneBots 容器里运行抖音接收和 Chromium 网页发送，AstrBot 负责生成回复。支持一个独立抖音账号、一个指定群和可选的白名单私聊。每次发送接受一段文字或一张图片，GIF 会以静态 PNG 发出。固定的 OneBots 镜像与 `@onebots/adapter-douyin` 1.0.1 配套。派生镜像为网关注册加载器，运行时加载适配器补丁，持久卷里的适配器文件不变。功能变更和 AstrBot 部署交接见[更新记录](CHANGELOG.md)。
 
 ## 准备工作区
 
