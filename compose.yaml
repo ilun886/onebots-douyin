@@ -1,13 +1,37 @@
 services:
   onebots:
-    build: .
+    container_name: onebots-douyin
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-ghcr.io/lc-cn/onebots@sha256:114ae91f2662720e45e4ba08518c52c50a17a5a596d95662f18196aa2cd81f15}
+        ALPINE_MIRROR: ${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
     image: onebots-douyin:local
-    network_mode: host
-    command: ["serve", "--data-dir", "/data", "--host", "127.0.0.1", "--port", "${ONEBOTS_MANAGEMENT_PORT:-6727}"]
+    command: ["serve", "--data-dir", "/data", "--host", "0.0.0.0", "--port", "${ONEBOTS_MANAGEMENT_PORT:-6727}"]
     init: true
     restart: unless-stopped
     shm_size: 256m
+    mem_limit: 1200m
+    memswap_limit: 2000m
+    cpus: 2
+    ports:
+      - "127.0.0.1:${ONEBOTS_MANAGEMENT_PORT:-6727}:${ONEBOTS_MANAGEMENT_PORT:-6727}"
+    networks:
+      - astrbot_net
     environment:
       DOUYIN_ISOLATED_ACCOUNT: ${DOUYIN_ISOLATED_ACCOUNT:-personal}
+      NODE_OPTIONS: "--max-old-space-size=256"
+      DOUYIN_IDLE_TIMEOUT_MS: "${DOUYIN_IDLE_TIMEOUT_MS:-720000}"
     volumes:
       - ${ONEBOTS_DATA_DIR:-./data}:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+networks:
+  astrbot_net:
+    name: ${ONEBOTS_DOCKER_NETWORK:-snowluma_default}
+    external: true

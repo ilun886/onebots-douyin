@@ -9,7 +9,7 @@ import { isolatedAccountDir, patchAdapter } from '../src/adapter-patch.mjs';
 import { decodeOutgoingImage } from '../src/image.mjs';
 import { classifyReceipt, openReceipts } from '../src/receipt.mjs';
 import { classifyText } from '../src/text.mjs';
-import { applyOutgoingPrefix, buildSelfEchoEvent, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, withTimeout } from '../src/route.mjs';
+import { applyOutgoingPrefix, buildSelfEchoEvent, createCircuitBreaker, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, receiptPollDelay, withTimeout } from '../src/route.mjs';
 
 process.env.DOUYIN_ISOLATED_ACCOUNT = 'personal';
 
@@ -253,4 +253,60 @@ test('withTimeout resolves fast promises and rejects hung promises with label', 
         () => withTimeout(new Promise(() => {}), 30, 'browser_submit_timeout'),
         /browser_submit_timeout/,
     );
+});
+
+test('recentAnchors prefers plain text over emoji messages and falls back when needed', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'onebots-douyin-anchors-'));
+    const receiptDb = join(dir, 'receipt.sqlite');
+    try {
+        const db = new DatabaseSync(receiptDb);
+        try {
+            db.exec('CREATE TABLE messages (conversation_id TEXT, create_time INTEGER, payload TEXT)');
+            const insert = db.prepare('INSERT INTO messages VALUES (?, ?, ?)');
+            const base = {
+                msgType: 7, senderUid: '1', status: 0, version: 0,
+                ext: { im_callback_status_code: '0' },
+            };
+            insert.run('ours', 1000, JSON.stringify({ ...base, msgId: '1', content: JSON.stringify({ text: '纯文本锚点一' }) }));
+            insert.run('ours', 2000, JSON.stringify({ ...base, msgId: '2', content: JSON.stringify({ text: '带表情消息🐟' }) }));
+            insert.run('ours', 3000, JSON.stringify({ ...base, msgId: '3', content: JSON.stringify({ text: '纯文本锚点二' }) }));
+            insert.run('ours', 4000, JSON.stringify({ ...base, msgId: '4', content: JSON.stringify({ text: '最新带表情😤' }) }));
+        } finally {
+            db.close();
+        }
+        const receipts = openReceipts({ receiptDb, thread: 'ours', senderUid: '1' });
+        try {
+            assert.deepEqual(
+                receipts.recentAnchors(3),
+                ['纯文本锚点二', '纯文本锚点一', '最新带表情😤'],
+            );
+            assert.deepEqual(
+                receipts.recentAnchors(2),
+                ['纯文本锚点二', '纯文本锚点一'],
+            );
+        } finally {
+            receipts.close();
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('receiptPollDelay ramps up from fast short polling to capped interval', () => {
+    assert.deepEqual(
+        [0, 1, 2, 3, 4, 5, 6, 10].map(receiptPollDelay),
+        [50, 80, 120, 180, 250, 400, 400, 400],
+    );
+});
+
+test('circuit breaker trips on risk control / need login and stays open until reset', () => {
+    const breaker = createCircuitBreaker();
+    assert.equal(breaker.isOpen(), false);
+    breaker.trip('RISK_CONTROL', '/data/douyin-web/last-blocker.png');
+    assert.equal(breaker.isOpen(), true);
+    assert.equal(breaker.status().reason, 'RISK_CONTROL');
+    assert.equal(breaker.status().screenshot, '/data/douyin-web/last-blocker.png');
+    breaker.reset();
+    assert.equal(breaker.isOpen(), false);
+    assert.equal(breaker.status().reason, null);
 });

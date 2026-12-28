@@ -1,5 +1,24 @@
 # 更新记录
 
+## 2026-12-28
+
+### 性能优化、风控熔断与生产隔离升级
+
+- **浏览器提速与加固 (`src/browser.mjs`, `src/cli.mjs`)**：
+  - 补全 5 项 Chromium 启动参数（`--disable-dev-shm-usage`、`--disable-blink-features=AutomationControlled`、`--disable-gpu`、`--renderer-process-limit=1`、`--mute-audio`）。
+  - 发消息模式通过 `context.route` 拦截 `media`、`font`、`image` 及埋点域名；`douyin-web login` 自动关闭图片拦截以正常渲染登录二维码。
+  - 新增「是否保存登录信息？」弹窗关闭，以及优先识别风控/滑块（`RISK_CONTROL`）与明确登录框（`NEED_LOGIN`，排除「登录后查看更多」）的阻塞检测。
+  - 置顶群点击与发送按钮均补齐 JS 完整指针事件链兜底；移除全页 `querySelectorAll('*')` 扫描，改为仅扫描聊天区底部最近 30 个消息容器并支持本轮热聊盖章免重扫。
+  - 单次 `page.evaluate()` 合并发前预检，采用原生 `MutationObserver` 替代 40ms 跨进程轮询，重写清框改用 `editor.fill('')` + `document.execCommand('delete')`。
+- **按需并行唤醒、闲置休眠与熔断 (`src/route.mjs`, `src/install-manager-hook.mjs`)**：
+  - 移除 30s 后台健康巡检、2 小时强重启及默认 250ms `selfEcho` SQLite 轮询。
+  - 在 `allowIncoming()` 放行白名单消息同毫秒异步触发 `prewarmBrowser()`，与 AI 思考并行完成浏览器唤醒与 1 次严格检验；闲置 12 分钟（`DOUYIN_IDLE_TIMEOUT_MS`）自动关闭 Chromium 释放内存。
+  - 捕获 `RISK_CONTROL`、`NEED_LOGIN`、`7523` 时立即熔断暂停发送并保存诊断截图。
+  - 子进程环境变量白名单补充 `NODE_OPTIONS` 与 `DOUYIN_IDLE_TIMEOUT_MS`。
+- **容器编排与验证 (`Dockerfile`, `compose.yaml`, `test/`)**：
+  - 切换为外部桥接网络与宿主机 `127.0.0.1:6727` 回环绑定，增加内存/CPU 硬安全阀（`1200m` / `2000m` swap / `2 cpus`）与日志轮转，支持国内加速构建参数同时保持上游 CI 默认兼容。
+  - 全部 17 项单元测试、离线 Chromium 冒烟与真群端到端验收通过（空载 0 Chromium / `~170 MiB`，热聊 `readyMs = 0 ms`，文字 `submitMs = 189~472 ms`，表情包 `submitMs = 418 ms`）。
+
 ## 2026-12-08
 
 ### OneBots 抖音适配器

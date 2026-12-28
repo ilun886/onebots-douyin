@@ -72,7 +72,8 @@ async function login(page, route) {
 
 async function main(command) {
     if (command === 'smoke') {
-        const browser = await launchProfile();
+        const blockResources = command !== 'login';
+    const browser = await launchProfile({ blockResources });
         try {
             const page = browser.pages()[0] ?? await browser.newPage();
             await page.setContent('<title>Chromium OK</title>');
@@ -89,7 +90,8 @@ async function main(command) {
     }
     const settings = await readRoute();
     assertBrowserAccount(settings);
-    const browser = await launchProfile();
+    const blockResources = command !== 'login';
+    const browser = await launchProfile({ blockResources });
     try {
         const page = browser.pages()[0] ?? await browser.newPage();
         if (command === 'check-group') {

@@ -2,6 +2,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { normalizeText } from './text.mjs';
 
 const CLOCK_SKEW_MS = 10000;
+const EMOJI_OR_SURROGATE_RE = /[\uD800-\uDFFF\u2600-\u27BF\uFE0F\u200D]/;
+
+function hasEmojiOrSurrogate(text) {
+    return EMOJI_OR_SURROGATE_RE.test(text);
+}
 
 function tryParseJson(raw) {
     if (typeof raw !== 'string') return raw && typeof raw === 'object' ? raw : null;
@@ -94,21 +99,26 @@ export function openReceipts(route) {
                 return { seenIds };
             },
             recentAnchors(limit = 10, thread = route.thread) {
-                const anchors = [];
+                const plain = [];
+                const withEmoji = [];
                 const seen = new Set();
                 try {
-                    for (const { payload } of recent.iterate(thread, 50)) {
+                    for (const { payload } of recent.iterate(thread, 60)) {
                         const message = tryParseJson(payload);
                         const text = extractMessageText(message);
                         if (!text || text.length < 2 || /[\r\n]/.test(text) || seen.has(text)) continue;
                         seen.add(text);
-                        anchors.push(text);
-                        if (anchors.length >= limit) break;
+                        if (hasEmojiOrSurrogate(text)) {
+                            withEmoji.push(text);
+                        } else {
+                            plain.push(text);
+                            if (plain.length >= limit) break;
+                        }
                     }
                 } catch (error) {
                     if (!isSqliteBusy(error)) throw error;
                 }
-                return anchors;
+                return [...plain, ...withEmoji].slice(0, limit);
             },
             find(text, submittedAt, baseline, thread = route.thread) {
                 const expected = normalizeText(text);

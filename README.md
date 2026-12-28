@@ -1,63 +1,126 @@
-# OneBots 抖音云端发送
+# OneBots 抖音云端发送 (`onebots-douyin`)
 
-在一个 OneBots 容器里运行抖音接收和 Chromium 网页发送，AstrBot 负责生成回复。支持一个独立抖音账号、一个指定群和可选的白名单私聊。每次发送接受一段文字或一张图片，GIF 会以静态 PNG 发出。固定的 OneBots 镜像与 `@onebots/adapter-douyin` 1.0.1 配套。派生镜像为网关注册加载器，运行时加载适配器补丁，持久卷里的适配器文件不变。功能变更和 AstrBot 部署交接见[更新记录](CHANGELOG.md)。
+在一个轻量级 OneBots 容器中实现**「底层协议收消息 + 按需无头 Chromium 网页发消息」**的抖音机器人桥接方案，通过 **OneBot v11 反向 WebSocket** 与 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 对接。
+
+- 固定 OneBots 基础镜像 digest，精准配套 `@onebots/adapter-douyin@1.0.1`。
+- 利用 Node.js 24+ 运行时加载钩子（`registerHooks`）热接管收发入口，持久卷内的官方适配器原文件零入侵。
+- 支持单个独立抖音账号、置顶目标群聊及可选白名单私聊；每次发送支持纯文字或 JPG/PNG/GIF（GIF 自动抽取首帧转静态 PNG）并核对本地 SQLite 真回执。
+- 详细版本演进与交接记录见 [更新记录](CHANGELOG.md)。
+
+---
+
+## 核心架构与工作流程
+
+```mermaid
+flowchart LR
+    A["抖音协议收消息<br/>(douyin-im)"] --> B["allowIncoming()<br/>白名单与触发词校验"]
+    B -->|"并行异步唤醒"| C["prewarmBrowser()<br/>精简 Chromium 进置顶群 + 1次严格检验"]
+    B -->|"OneBot v11 反向 WS<br/>ws://astrbot:6200/ws"| D["AstrBot 大脑<br/>大模型思考 + 记忆 + 分段回复"]
+    D -->|"下发发送指令"| E["route.mjs 串行队列<br/>复用已盖章标签页"]
+    C -.->|"AI 思考期间提前就绪"| E
+    E --> F["browser.mjs<br/>合并预检 + MutationObserver<br/>+ JS 指针事件兜底"]
+    F --> G["本地 im-state.sqlite<br/>真群号回执核验"]
+    G -->|"连续闲置 12 分钟"| H["自动关闭 Chromium<br/>内存回落至 ~170 MiB"]
+```
+
+### 核心特性与优化亮点
+
+1. **按需并行唤醒 + 闲置自动休眠**
+   - 彻底移除 30 秒后台健康巡检、2 小时强制重启和 250ms 空转 SQLite 轮询。
+   - 白名单消息到达瞬间异步触发 `prewarmBrowser()`，与云端大模型思考并行拉起浏览器并完成置顶群校验，抵消冷启动延迟（实测首条发送 `readyMs = 0 ms`）。
+   - 连续 12 分钟（`DOUYIN_IDLE_TIMEOUT_MS` 可配）无消息收发自动关闭 Chromium 进程，空载容器内存回落至 `~170 MiB`（零空载浏览器进程）。
+2. **精准网络资源拦截与启动加固**
+   - 启动参数内置 `--disable-dev-shm-usage`、`--disable-blink-features=AutomationControlled`、`--disable-gpu`、`--renderer-process-limit=1`、`--mute-audio`。
+   - 发消息模式下通过 `context.route` 拦截 `media`、`font`、`image`（头像/封面）及统计埋点域名；执行 `douyin-web login` 扫码时自动放行图片以确保二维码正常加载。
+3. **置顶群 1 次严格检验 + 热聊高速发送**
+   - 浏览器醒来直达 `/chat`，按群名精准定位（防「互动消息 / 抖音小助手」插队），点击受阻自动走完整 JS 指针事件链（`pointerover -> pointerdown -> mousedown -> pointerup -> mouseup -> click`）兜底。
+   - 取消全页 `querySelectorAll('*')` 扫描，仅读取聊天区底部最近 30 个消息容器，结合本地 `im-state.sqlite` 真实群号的近期文本锚点完成 1 次严格检验并盖章；本轮热聊免重复扫气泡。
+   - 单次 `page.evaluate()` 合并发前预检，采用原生 `MutationObserver` 替代 40ms 跨进程轮询，清框改用 `editor.fill("")` + `document.execCommand('delete')`。
+4. **风控熔断与同机资源安全阀**
+   - 主动清理「是否保存登录信息？」弹窗；优先识别「安全验证 / 滑块」抛 `RISK_CONTROL`，仅凭明确登录框文案抛 `NEED_LOGIN`（不误伤「登录后查看更多」）。
+   - 遇到 `RISK_CONTROL`、`NEED_LOGIN` 或回执 `7523`（可见性受限）立即熔断暂停发送并留存诊断截图，杜绝反复硬撞风控。
+   - `compose.yaml` 内置 `mem_limit: 1200m`、`memswap_limit: 2000m`、`cpus: 2`、`NODE_OPTIONS=--max-old-space-size=256` 与日志轮转（`20m × 3`），保障同机其他服务稳定运行。
+
+### 实测性能参考（4C 4G 云服务器）
+
+| 场景 | 空载/预热状态 | `readyMs` | `submitMs` | `totalMs`（含 SQLite 回执） |
+| :--- | :--- | :---: | :---: | :---: |
+| 空闲休眠态 | 0 Chromium 进程，`~170 MiB` 内存，CPU `< 0.1%` | — | — | — |
+| 休眠唤醒首条文字 | 并行预热 `~9.4s`（被 AI 思考覆盖） | **`0 ms`** | **`472 ms`** | `1.57 s` |
+| 热聊连续文字 | 复用已盖章标签页，零兜底 | **`0 ms`** | **`189 ~ 206 ms`** | `0.90 ~ 1.30 s` |
+| 热聊图片/GIF 表情包 | 首帧自动转 PNG 上传 | **`0 ms`** | **`418 ms`** | `3.11 s` |
+
+---
 
 ## 开发中遇到的问题
 
 | 问题 | 处理方式 |
 | --- | --- |
-| SDK 发信曾返回 `10509`，提示升级抖音聊天客户端。网页发图也曾返回 `7523`，表示可见性受限。 | 当前由 Chromium 发送文字和图片，并核对与本次内容、会话和发送方匹配的回执。可见性受限时返回失败，缺少明确回执时返回结果未知，避免自动重发造成重复消息。 |
-| 网页会话定位容易受同名文字和页面加载延迟影响，编辑器偶尔无法正确聚焦。 | 提交前校验登录账号和目标会话，用近期消息辅助核对群聊，并检查编辑器中的文本写入和提交状态。 |
-| 群聊里已有模型请求时，AstrBot 的 SpectreCore 可能跳过后续消息。 | 为指定群提供 [SpectreCore 排队补丁](deploy/spectrecore-queue.patch)。启用后按顺序处理符合回复条件的消息。 |
-| 收到的部分图片需要解密，发图还遇到过大小限制和 GIF 兼容问题。 | 支持符合条件的入站图片解密。出站通过 Chromium 上传 JPG 或 PNG，GIF 提取首帧后转成静态 PNG。 |
-| 每次发送都启动浏览器会增加延迟，网页登录也可能过期。 | 复用已校验的群页，并给浏览器操作设置超时。登录过期后可以重新扫码。 |
+| SDK 直接发信易触发 `10509` 或 `7523`（可见性受限）。 | 采用协议收 + 完整版 Chromium 网页发，并按真实群号核对本地 SQLite 回执；命中 `7523` 立即熔断停手，无明确回执不自动重发。 |
+| 网页会话定位受同名文本、浮层遮挡和全页 DOM 扫描拖慢影响。 | 置顶目标群 + 底部最近 30 个消息容器锚点检验 + 1 次盖章免重扫 + JS 指针事件链兜底。 |
+| 每次发消息冷启动慢、后台常驻又吃内存。 | 改为收消息同毫秒异步并行预热 + 12 分钟闲置自动关闭 Chromium 休眠。 |
+| 群聊并发时 AstrBot SpectreCore 可能跳过后续消息。 | 为目标群提供 [SpectreCore 排队补丁](deploy/spectrecore-queue.patch)，按序串行处理触发消息。 |
+| 入站抖音图片加密、出站 GIF 兼容受限。 | 自动 `AES-256-GCM` 解密入站图片；出站支持 JPG/PNG（上限 5 MB），GIF（上限 10 MB）提取首帧转静态 PNG。 |
 
-## 在另一台电脑复现
+---
 
-完整部署以 **Linux 和 Docker Compose** 为准。仓库提供 OneBots 容器的构建文件、依赖锁和配置示例。需要机器人自动回复时，请准备一个可访问的 AstrBot 实例，并配置 OneBot v11 反向 WebSocket 连接。需要复现原部署的自定义人格、记忆或插件行为时，请另行准备对应的 AstrBot 数据和配置。
+## 快速部署指南（Linux + Docker Compose）
 
-### 准备工作区
+### 1. 前置准备
+- 准备一台运行 Linux + Docker Compose 的服务器，并确保已存在运行中的 AstrBot（已启用 OneBot v11 反向 WebSocket，如 `6200` 端口）及共用 Docker 网络（如 `snowluma_default`）。
+- 在手机或网页抖音里，将目标固定群聊设为**置顶**。
 
-克隆本仓库的默认分支并进入仓库目录。以下是使用默认数据目录的示例。
+### 2. 准备配置文件
 
 ```sh
+git clone https://github.com/ilun886/onebots-douyin.git
+cd onebots-douyin
 mkdir -p data
 cp .env.example .env
 cp onebots.example.yaml data/config.yaml
 cp route.example.json data/douyin-web-route.json
 ```
 
-1. 在 `.env` 中将 `ONEBOTS_DATA_DIR` 指向部署数据目录。若改用了其他目录，把上面生成的两个配置文件放到该目录。示例使用主机网络，OneBots 管理台只监听服务器的回环地址。已有 OneBots 在运行时，为测试实例选择不同的 `ONEBOTS_MANAGEMENT_PORT`。
-2. 在 `config.yaml` 中按 [OneBots 配置示例](onebots.example.yaml) 填写 AstrBot 的 OneBot v11 反向 WebSocket 地址和鉴权令牌。AstrBot 在另一台机器运行时，填写新部署能够访问的地址。
-3. 在 `douyin-web-route.json` 中按 [发送规则示例](route.example.json) 填写目标账号、抖音昵称及抖音主页显示的抖音号。先保留 `enabled: false`。账号别名须与 `DOUYIN_ISOLATED_ACCOUNT` 一致。
-4. 使用 `docker compose up -d --build` 启动。在 OneBots 管理台安装抖音适配器和 OneBot v11，核对活动的抖音适配器版本为 1.0.1。已有部署如改过运行目录里的适配器代码，应在独立数据目录使用干净的扩展版本来验证。
+1. **编辑 `.env`**：配置 `ONEBOTS_DATA_DIR`、`ONEBOTS_DOCKER_NETWORK`、`DOUYIN_ISOLATED_ACCOUNT` 与 `DOUYIN_IDLE_TIMEOUT_MS`。如在国内服务器构建，可取消注释国内镜像加速参数（`BASE_IMAGE`、`ALPINE_MIRROR`、`NPM_REGISTRY`）。
+2. **编辑 `data/config.yaml`**：将 `ws_reverse` 改为同网络 AstrBot 地址（如 `ws://astrbot:6200/ws`）并填写 `access_token`。
+3. **编辑 `data/douyin-web-route.json`**：填写目标账号昵称（`accountName`）、主页抖音号（`publicId`）与群名（`group`），先保持 `enabled: false`、`selfEcho.enabled: false`。
+4. **构建并启动**：
+   ```sh
+   docker compose up -d --build
+   ```
+   > OneBots 管理台严格仅绑定宿主机 `127.0.0.1:6727`，请通过 SSH 隧道（`ssh -N -L 6727:127.0.0.1:6727 <server>`）安全访问，切勿暴露公网。
 
-### 登录、检查和启用
+### 3. 双端登录、校验与启用
 
-1. 在 OneBots 的「待办」里，用目标抖音账号扫码登录。该账号使用自己的登录目录。填写 `senderUid`，即 OneBots 中的抖音用户内部 UID。它与主页显示的 `publicId` 是两个字段。
-2. 在服务器终端执行 `docker compose exec onebots douyin-web login`。命令会在持久卷的 `douyin-web/login.png` 更新登录界面。通过已有的私有文件通道查看该图片，在抖音 App 扫码并确认。登录窗口等待约三分钟，结束时会清除图片。如抖音要求在网页里操作额外验证，需要通过服务器的可交互浏览器完成。
-3. 填写群名、OneBots 获取的稳定群会话 ID，以及群中新近的一条唯一纯文字。标记用于对照网页中实际选中的群页，初始校验时须能在该群打开时的消息列表找到；群聊推进后也会结合 `im-state.sqlite` 中该群近期消息做动态锚点核对。
-4. 运行 `docker compose exec onebots douyin-web check-group`。核对成功后，把 `enabled` 改为 `true`（建议写入临时文件后通过 `mv` 原子替换 `douyin-web-route.json`）。仅指定账号会收到该群事件并发送回复。其他账号在这个群的回复会拦截，个人账号的其他会话也不会交给 AstrBot。
+1. **协议端扫码登录**：通过 SSH 隧道打开 `http://127.0.0.1:6727`，在「待办」中用目标抖音号扫码登录（如遇抖音二次安全验证，按页面提示链接完成官方验证）。上线后将生成的内部 UID 填入 `douyin-web-route.json` 的 `senderUid`，并填入真实群会话 ID（`thread`）。
+2. **网页端扫码登录**：执行 `docker compose exec onebots douyin-web login`，查看持久卷中的 `douyin-web/login.png` 扫码登录。若网页端弹出短信验证/滑块，可通过服务器临时回环 noVNC 可视化窗口拉起同镜像 Chromium 挂载 `/data/douyin-web/profile` 完成人工验证后关闭窗口。
+3. **核对群绑定并原子启用**：
+   ```sh
+   docker compose exec onebots douyin-web status
+   docker compose exec onebots douyin-web check-group
+   ```
+   确认输出「指定账号、群绑定和回执数据库检查通过。」后，将 `data/douyin-web-route.json` 中的 `enabled` 原子切换为 `true` 即可生效。
 
-`douyin-web status` 可检查浏览器登录身份。两个账号参与过群测试时，用另一个群成员账号核对送达。抖音返回 `7523` 或可见性受限时，路由会返回失败。未拿到明确回执时会返回结果未知，程序不会自动重发。
+---
 
-### 检查复现结果
+## 本地测试与零风险回滚
 
-在测试群发一条符合触发规则的消息，依次确认 OneBots 收到事件、AstrBot 生成回复、抖音返回成功回执，以及另一名群成员能看到回复。需要发图时，用一张无个人信息的测试图片重复以上检查。启用白名单私聊后，用测试账号单独核对。已验证过的图片场景见[更新记录](CHANGELOG.md#验证范围)。
-
-## 验证和回滚
-
-本地运行单测需要 Node.js 24 或更新版本。容器冒烟可离线运行，无需抖音登录或 AstrBot。
+### 离线自动化验证（Node.js 24+）
 
 ```sh
 npm ci --ignore-scripts
 npm test
 docker build -t onebots-douyin:local .
 docker run --rm --network none --entrypoint douyin-web onebots-douyin:local smoke
+docker run --rm --network none --user node --shm-size 256m \
+  -v "$PWD/test:/opt/onebots-douyin/test:ro" \
+  --entrypoint npm onebots-douyin:local run test:browser
 ```
 
-如服务器下载 Alpine 软件包较慢，可给镜像构建传入可信仓库的 `ALPINE_MIRROR` 参数。默认使用 Alpine 官方源。
+### 回滚与停机
 
-把 `enabled` 改回 `false` 即可暂停这个账号的群收发。镜像切换前先记录当前镜像 digest，并备份部署数据目录。登录态、聊天数据库、令牌和二维码只留在部署目录中。
+- **1 秒暂停发送**：将 `data/douyin-web-route.json` 的 `enabled` 改回 `false`。
+- **彻底下线零残留**：运行 `docker compose down`（不影响同机运行的 QQ 或 AstrBot）。
+- **隐私安全**：`.gitignore` 已严格排除 `.env`、`data/`、`*.sqlite*`、`*.png`、`*.log` 等运行期敏感文件，切勿手动强制提交登录态或令牌。
 
 上游项目：[OneBots](https://github.com/lc-cn/onebots)。

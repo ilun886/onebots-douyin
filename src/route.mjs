@@ -5,21 +5,71 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { browserState, isolatedAlias, listAllowedTargets, normalizeTriggerKeywords, readRoute, requireRoute } from './config.mjs';
 import { classifyText, normalizeText } from './text.mjs';
 import { openReceipts } from './receipt.mjs';
-import { launchProfile, submitImage, submitText, verifyGroup } from './browser.mjs';
+import {
+    captureBlockerScreenshot,
+    launchProfile,
+    openPinnedGroupOnChat,
+    submitImage,
+    submitText,
+} from './browser.mjs';
 import { decodeIncomingImage, decodeOutgoingImage } from './image.mjs';
 
 export { isolatedAccountDir } from './adapter-patch.mjs';
 
-const browserIdentityMs = 10 * 60 * 1000;
-const browserMaxAgeMs = 2 * 60 * 60 * 1000;
 const browserLaunchTimeoutMs = 30 * 1000;
 const browserVerifyTimeoutMs = 35 * 1000;
 const browserReadyTimeoutMs = browserLaunchTimeoutMs + browserVerifyTimeoutMs;
 const browserSubmitTimeoutMs = 45 * 1000;
 const browserCloseTimeoutMs = 5 * 1000;
+const defaultIdleTimeoutMs = 12 * 60 * 1000;
+const receiptPollDelaysMs = [50, 80, 120, 180, 250, 400];
 const maxSendQueueDepth = 20;
 const maxTrackedIds = 1000;
 const inFlightTtlMs = 45 * 1000;
+
+function getIdleTimeoutMs() {
+    const raw = Number(process.env.DOUYIN_IDLE_TIMEOUT_MS);
+    return Number.isFinite(raw) && raw >= 60 * 1000 ? raw : defaultIdleTimeoutMs;
+}
+
+export function createCircuitBreaker() {
+    let state = { open: false, reason: null, trippedAt: null, screenshot: null };
+    return {
+        isOpen() {
+            return state.open;
+        },
+        status() {
+            return { ...state };
+        },
+        trip(reason, screenshot = null) {
+            state = {
+                open: true,
+                reason: String(reason || 'UNKNOWN'),
+                trippedAt: Date.now(),
+                screenshot,
+            };
+            console.error('[douyin-web] CIRCUIT BREAKER TRIPPED (sending paused):', state);
+            return state;
+        },
+        reset() {
+            state = { open: false, reason: null, trippedAt: null, screenshot: null };
+        },
+    };
+}
+
+const circuitBreaker = createCircuitBreaker();
+
+export function getCircuitBreakerStatus() {
+    return circuitBreaker.status();
+}
+
+export function resetCircuitBreaker() {
+    circuitBreaker.reset();
+}
+
+export function receiptPollDelay(attempt) {
+    return receiptPollDelaysMs[Math.min(Math.max(0, attempt), receiptPollDelaysMs.length - 1)];
+}
 
 export async function withTimeout(promise, ms, label) {
     let timer;
@@ -70,12 +120,9 @@ let sendQueue = Promise.resolve();
 let queuedSends = 0;
 let browserSession;
 let browserClosing = Promise.resolve();
-let browserMaintenance;
-let selfEchoTimer;
-let selfEchoBusy = false;
+let idleSleepTimer = null;
+let prewarmInFlight = false;
 let selfEchoRuntime = null;
-let selfEchoStartMs = null;
-let selfEchoCursorMs = null;
 
 function rememberBounded(set, id) {
     if (!id) return;
@@ -150,7 +197,32 @@ export function createSelfEchoTracker() {
 
 const selfTracker = createSelfEchoTracker();
 
+function clearIdleTimer() {
+    if (idleSleepTimer) {
+        clearTimeout(idleSleepTimer);
+        idleSleepTimer = null;
+    }
+}
+
+function touchIdleTimer() {
+    clearIdleTimer();
+    const timeoutMs = getIdleTimeoutMs();
+    idleSleepTimer = setTimeout(() => {
+        idleSleepTimer = null;
+        if (queuedSends > 0) {
+            touchIdleTimer();
+            return;
+        }
+        if (browserSession) {
+            console.info('[douyin-web] Idle timeout reached; closing browser to release memory');
+            closeSession();
+        }
+    }, timeoutMs);
+    idleSleepTimer.unref?.();
+}
+
 function closeSession() {
+    clearIdleTimer();
     if (!browserSession) return;
     const session = browserSession;
     browserSession = undefined;
@@ -174,68 +246,110 @@ function closeSession() {
     });
 }
 
-function groupSession(route, anchors) {
+function targetStampKey(target) {
+    return `${target.kind}:${target.thread}:${target.name}`;
+}
+
+function groupSession(route, anchors, initialTarget = null) {
     const key = JSON.stringify([route.account, route.accountName, route.publicId, route.thread,
         route.senderUid, route.group, route.groupMarker]);
     if (browserSession?.key !== key) closeSession();
     if (!browserSession) {
-        const session = { key, expiresAt: 0, createdAt: Date.now() };
+        const defaultTarget = initialTarget ?? {
+            kind: 'group',
+            thread: route.thread,
+            name: route.group,
+            marker: route.groupMarker ?? '',
+        };
+        const session = {
+            key,
+            createdAt: Date.now(),
+            verifiedTargets: new Set(),
+            page: null,
+        };
         session.ready = browserClosing.then(async () => {
-            session.browser = await withTimeout(launchProfile(), browserLaunchTimeoutMs, 'browser_launch_timeout');
+            session.browser = await withTimeout(
+                launchProfile({ blockResources: true }),
+                browserLaunchTimeoutMs,
+                'browser_launch_timeout',
+            );
             session.browser.once('close', () => {
-                if (browserSession === session) closeSession();
+                if (browserSession === session) {
+                    console.warn('[douyin-web] Browser context closed unexpectedly; clearing session');
+                    closeSession();
+                }
+            });
+            const underlying = session.browser.browser?.();
+            underlying?.once('disconnected', () => {
+                if (browserSession === session) {
+                    console.warn('[douyin-web] Browser disconnected; clearing session');
+                    closeSession();
+                }
             });
             const page = session.browser.pages()[0] ?? await session.browser.newPage();
-            return { page };
-        });
-        browserSession = session;
-    }
-    const session = browserSession;
-    if (Date.now() >= session.expiresAt) {
-        session.expiresAt = Date.now() + browserIdentityMs;
-        session.ready = session.ready.then(async ({ page }) => {
+            session.page = page;
+            page.once('close', () => {
+                if (browserSession === session) {
+                    console.warn('[douyin-web] Chat page closed; invalidating session');
+                    closeSession();
+                }
+            });
             const verifiedHeader = await withTimeout(
-                verifyGroup(page, route, anchors),
+                openPinnedGroupOnChat(page, route, anchors, defaultTarget),
                 browserVerifyTimeoutMs,
                 'browser_verify_timeout',
             );
-            console.info('[douyin-web] Persistent group page ready');
-            return { page, verifiedHeader };
+            session.verifiedTargets.add(targetStampKey(defaultTarget));
+            touchIdleTimer();
+            console.info('[douyin-web] On-demand chat page verified and ready:', {
+                target: defaultTarget.name,
+                kind: defaultTarget.kind,
+                warmMs: Date.now() - session.createdAt,
+            });
+            return { page, verifiedHeader, session };
         });
+        browserSession = session;
     }
-    return session;
+    touchIdleTimer();
+    return browserSession;
 }
 
-async function maintainGroupBrowser(account) {
+export async function prewarmBrowser(account, targetHint = null) {
+    if (account !== isolatedAlias()) return;
+    if (circuitBreaker.isOpen() || prewarmInFlight || browserSession) return;
+    prewarmInFlight = true;
+    let receipts;
     try {
         const settings = await readRoute();
-        if (queuedSends > 0) return;
-        if (!permitsMessage(settings, account, settings?.thread ?? null, 'group')) {
-            closeSession();
-            return;
-        }
-        if (browserSession && Date.now() - browserSession.createdAt >= browserMaxAgeMs) {
-            console.info('[douyin-web] Recycling idle browser session');
-            closeSession();
-        }
+        if (!settings || settings.enabled !== true || settings.account !== account) return;
         const route = requireRoute(settings);
-        const receipts = openReceipts(route);
-        let anchors;
-        try {
-            anchors = receipts.recentAnchors(10, route.thread);
-        } finally {
-            receipts.close();
-        }
-        const session = groupSession(route, anchors);
-        try {
-            const { page } = await withTimeout(session.ready, browserReadyTimeoutMs, 'browser_maintain_timeout');
-            if (page.isClosed() && queuedSends === 0 && browserSession === session) closeSession();
-        } catch (error) {
-            if (queuedSends === 0 && browserSession === session) closeSession();
-            console.warn('[douyin-web] Persistent group page unavailable:', error?.message || error?.name);
-        }
+        const target = targetHint ?? {
+            kind: 'group',
+            thread: route.thread,
+            name: route.group,
+            marker: route.groupMarker ?? '',
+        };
+        receipts = openReceipts(route);
+        const anchors = receipts.recentAnchors(10, target.thread);
+        receipts.close();
+        receipts = undefined;
+
+        const session = groupSession(route, anchors, target);
+        await withTimeout(session.ready, browserReadyTimeoutMs, 'browser_prewarm_timeout');
     } catch (error) {
-        console.warn('[douyin-web] Persistent group check skipped:', error?.message || error?.name);
+        const code = error?.code || error?.message;
+        if (code === 'RISK_CONTROL' || code === 'NEED_LOGIN') {
+            const shot = browserSession?.page
+                ? await captureBlockerScreenshot(browserSession.page, 'last-blocker.png')
+                : null;
+            circuitBreaker.trip(code, shot);
+        } else {
+            console.warn('[douyin-web] Parallel prewarm failed:', error?.message || error?.name);
+        }
+        closeSession();
+    } finally {
+        receipts?.close();
+        prewarmInFlight = false;
     }
 }
 
@@ -288,91 +402,10 @@ export function applyOutgoingPrefix(text, prefix = '') {
     return `${tag}${text}`;
 }
 
-async function pollSelfEcho(account) {
-    if (selfEchoBusy || !selfEchoRuntime?.dispatchMessage || !selfEchoRuntime?.getProjection) return;
-    selfEchoBusy = true;
-    let receipts;
-    try {
-        const settings = await readRoute();
-        if (!settings || settings.enabled !== true || settings.account !== account) return;
-        const route = requireRoute(settings);
-        if (!route.selfEcho.enabled) return;
-
-        receipts = openReceipts(route);
-        if (selfEchoCursorMs === null) {
-            selfEchoStartMs = Math.max(Date.now(), receipts.latestCreateTime() + 1);
-            selfEchoCursorMs = selfEchoStartMs;
-            for (const target of route.targets) {
-                for (const row of receipts.listSelfTextSince(target.thread, Math.max(0, selfEchoStartMs - 60000))) {
-                    selfTracker.markSeen(row.id);
-                }
-            }
-            return;
-        }
-
-        const sinceMs = Math.max(0, selfEchoCursorMs - 10000);
-        let maxCreateTime = selfEchoCursorMs;
-        const pending = [];
-
-        for (const target of route.targets) {
-            const rows = receipts.listSelfTextSince(target.thread, sinceMs);
-            for (const row of rows) {
-                if (row.createTime > maxCreateTime) maxCreateTime = row.createTime;
-                if (row.createTime < selfEchoStartMs) continue;
-                const acceptedText = selfTracker.acceptSelfMessage(
-                    target.thread,
-                    row.id,
-                    row.text,
-                    route.selfEcho.prefix,
-                );
-                if (!acceptedText) continue;
-                if (route.outgoingPrefix && acceptedText.startsWith(route.outgoingPrefix)) {
-                    continue;
-                }
-                if (target.kind === 'private' && target.requireTrigger !== false
-                    && !matchesTriggerKeywords(acceptedText, route.triggerKeywords, false)) {
-                    continue;
-                }
-                pending.push({ target, message: { ...row, text: acceptedText } });
-            }
-        }
-        selfEchoCursorMs = maxCreateTime;
-        receipts.close();
-        receipts = undefined;
-
-        for (const item of pending) {
-            const projection = selfEchoRuntime.getProjection();
-            const event = buildSelfEchoEvent(item.target, item.message, route.selfEcho, projection);
-            if (!event) continue;
-            console.info('[douyin-web] Dispatching self-echo message:', {
-                kind: item.target.kind,
-                thread: item.target.thread,
-                msgId: item.message.id,
-                textLen: item.message.text.length,
-            });
-            await selfEchoRuntime.dispatchMessage(event);
-        }
-    } catch (error) {
-        console.warn('[douyin-web] Self-echo poll failed:', error?.message || error);
-    } finally {
-        receipts?.close();
-        selfEchoBusy = false;
-    }
-}
-
 export function startGroupBrowser(account, runtime) {
     if (account !== isolatedAlias()) return;
     if (runtime) selfEchoRuntime = runtime;
-    if (!browserMaintenance) {
-        void maintainGroupBrowser(account);
-        browserMaintenance = setInterval(() => void maintainGroupBrowser(account), 30000);
-        browserMaintenance.unref();
-    }
-    if (selfEchoRuntime && !selfEchoTimer) {
-        void pollSelfEcho(account);
-        selfEchoTimer = setInterval(() => void pollSelfEcho(account), 1200);
-        selfEchoTimer.unref();
-    }
+    console.info('[douyin-web] On-demand browser mode active (no idle Chromium, no background polling)');
 }
 
 export async function prepareIncomingMessage(account, event) {
@@ -413,16 +446,23 @@ export async function allowIncoming(account, thread, isGroup, senderUid = null, 
         )) {
             return false;
         }
+        const target = findAllowedTarget(settings, {
+            sceneType,
+            thread: thread || null,
+            peerUid: isGroup ? null : (senderUid || null),
+        });
         if (!isGroup && account === isolatedAlias()) {
-            const target = findAllowedTarget(settings, {
-                sceneType: 'private',
-                thread: thread || null,
-                peerUid: senderUid || null,
-            });
             const keywords = normalizeTriggerKeywords(settings?.triggerKeywords);
             if (target?.requireTrigger !== false && keywords.length
                 && !matchesTriggerKeywords(text, keywords, isMentionMe)) {
                 return false;
+            }
+        }
+        if (account === isolatedAlias() && target && settings?.enabled === true) {
+            if (browserSession) {
+                touchIdleTimer();
+            } else if (!circuitBreaker.isOpen()) {
+                void prewarmBrowser(account, target);
             }
         }
         return true;
@@ -467,6 +507,9 @@ async function sendViaBrowser(route, target, text, image) {
         const targetAnchors = target.thread === route.thread
             ? groupAnchors : receipts.recentAnchors(10, target.thread);
         const submit = image ? submitImage : submitText;
+        const sendStartedAt = Date.now();
+        let readyMs = 0;
+        let submitMs = 0;
         let digest;
         let baseline;
         let submitDiag = null;
@@ -474,24 +517,45 @@ async function sendViaBrowser(route, target, text, image) {
         let attempt = 0;
 
         for (; attempt < 2; attempt += 1) {
-            let source = groupSession(route, groupAnchors);
-            const warmed = await withTimeout(source.ready, browserReadyTimeoutMs, 'browser_ready_timeout').catch(() => null);
-            if (!warmed) {
-                closeSession();
-                source = groupSession(route, groupAnchors);
+            if (circuitBreaker.isOpen()) {
+                throw new Error('circuit_breaker_open:' + circuitBreaker.status().reason);
             }
-            const { page, verifiedHeader } = warmed
-                ?? await withTimeout(source.ready, browserReadyTimeoutMs, 'browser_ready_timeout');
+            const readyStart = Date.now();
+            let source = groupSession(route, targetAnchors, target);
+            let warmed;
+            try {
+                warmed = await withTimeout(source.ready, browserReadyTimeoutMs, 'browser_ready_timeout');
+            } catch (readyErr) {
+                const code = readyErr?.code || readyErr?.message;
+                if (code === 'RISK_CONTROL' || code === 'NEED_LOGIN') {
+                    const shot = source?.page
+                        ? await captureBlockerScreenshot(source.page, 'last-blocker.png')
+                        : null;
+                    circuitBreaker.trip(code, shot);
+                    closeSession();
+                    throw readyErr;
+                }
+                closeSession();
+                source = groupSession(route, targetAnchors, target);
+                warmed = await withTimeout(source.ready, browserReadyTimeoutMs, 'browser_ready_timeout');
+            }
+            const { page, verifiedHeader, session } = warmed;
+            readyMs = Date.now() - readyStart;
+            const stampKey = targetStampKey(target);
+            const sessionVerified = Boolean(session?.verifiedTargets?.has(stampKey));
             baseline = undefined;
             submitDiag = null;
             inFlightToken = null;
             let submissionStarted = false;
             const controller = new AbortController();
+            const submitStart = Date.now();
             try {
                 submittedAt = await withTimeout(submit(page, route, image ?? text, {
                     target,
                     anchors: targetAnchors,
                     verifiedHeader,
+                    sessionVerified,
+                    preferChatOnly: true,
                     allowInPageSwitch: true,
                     signal: controller.signal,
                     beforeClick: file => {
@@ -507,39 +571,98 @@ async function sendViaBrowser(route, target, text, image) {
                         submitDiag = diag;
                     },
                 }), browserSubmitTimeoutMs, 'browser_submit_timeout');
+                submitMs = Date.now() - submitStart;
+                session?.verifiedTargets?.add(stampKey);
+                touchIdleTimer();
                 break;
             } catch (error) {
                 controller.abort();
+                const errCode = error?.code || error?.message;
+                if (errCode === 'RISK_CONTROL' || errCode === 'NEED_LOGIN') {
+                    const shot = await captureBlockerScreenshot(page, 'last-blocker.png');
+                    circuitBreaker.trip(errCode, shot);
+                    if (inFlightToken) {
+                        selfTracker.releaseToken(inFlightToken);
+                        inFlightToken = null;
+                    }
+                    closeSession();
+                    throw error;
+                }
+                let canRetryUnclear = false;
+                if (!image && attempt === 0 && error?.message === 'message_submit_not_cleared'
+                    && error?.editorUnchanged === true && baseline) {
+                    const checkStart = error.submittedAt ?? submitStart;
+                    for (let check = 0; check < 3; check += 1) {
+                        const probe = receipts.find(text, checkStart, baseline, target.thread);
+                        if (probe.state === 'restricted') {
+                            selfTracker.markBotSent(probe.id, inFlightToken);
+                            const shot = await captureBlockerScreenshot(page, 'last-7523.png');
+                            circuitBreaker.trip('7523_RESTRICTED', shot);
+                            throw new Error('group_visibility_restricted');
+                        }
+                        if (probe.state === 'accepted') {
+                            selfTracker.markBotSent(probe.id, inFlightToken);
+                            touchIdleTimer();
+                            return probe.id;
+                        }
+                        if (check < 2) await sleep(200);
+                    }
+                    canRetryUnclear = true;
+                }
                 if (inFlightToken) {
                     selfTracker.releaseToken(inFlightToken);
                     inFlightToken = null;
                 }
-                const canRetry = attempt === 0 && !submissionStarted && (
-                    retryablePreSubmit.has(error?.message)
-                    || error?.message === 'browser_submit_timeout'
-                    || error?.name === 'TimeoutError'
+                const canRetry = attempt === 0 && (
+                    canRetryUnclear
+                    || (!submissionStarted && (
+                        retryablePreSubmit.has(error?.message)
+                        || error?.message === 'browser_submit_timeout'
+                        || error?.name === 'TimeoutError'
+                    ))
                 );
                 closeSession();
                 if (!canRetry) throw error;
-                console.warn('[douyin-web] Retrying send on fresh page after pre-submit error:', error?.message || error?.name);
+                console.warn('[douyin-web] Retrying send on fresh page after error:', error?.message || error?.name);
             }
         }
 
+        const receiptStart = Date.now();
         const receiptWaitMs = 12000;
         const deadline = Date.now() + receiptWaitMs;
+        let pollAttempt = 0;
         do {
             const result = image
                 ? receipts.findImage(digest, submittedAt, baseline, target.thread)
                 : receipts.find(text, submittedAt, baseline, target.thread);
             if (result.state === 'restricted') {
                 selfTracker.markBotSent(result.id, inFlightToken);
+                const shot = browserSession?.page
+                    ? await captureBlockerScreenshot(browserSession.page, 'last-7523.png')
+                    : null;
+                circuitBreaker.trip('7523_RESTRICTED', shot);
                 throw new Error('group_visibility_restricted');
             }
             if (result.state === 'accepted') {
                 selfTracker.markBotSent(result.id, inFlightToken);
+                touchIdleTimer();
+                console.info('[douyin-web] Send timing:', {
+                    kind: target.kind,
+                    media: image ? 'image' : 'text',
+                    reused: submitDiag?.reused ?? null,
+                    fallback: submitDiag?.usedFallback ?? null,
+                    attempt,
+                    readyMs,
+                    submitMs,
+                    receiptMs: Date.now() - receiptStart,
+                    totalMs: Date.now() - sendStartedAt,
+                });
                 return result.id;
             }
-            await sleep(500);
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) break;
+            await sleep(Math.min(receiptPollDelay(pollAttempt), remaining));
+            pollAttempt += 1;
         } while (Date.now() < deadline);
         selfTracker.releaseToken(inFlightToken);
         console.warn('[douyin-web] Delivery receipt timeout:', {
@@ -570,6 +693,9 @@ export async function trySendGroupMessage(account, sceneSource, message, sceneTy
         throw new Error('douyin_conversation_not_allowed');
     }
     if (account !== isolatedAlias()) return null;
+    if (circuitBreaker.isOpen()) {
+        throw new Error('circuit_breaker_open:' + circuitBreaker.status().reason);
+    }
     const route = requireRoute(settings);
     const target = findAllowedTarget(route, { sceneType: kind, thread: threadArg, peerUid: peerArg });
     if (!target) throw new Error('douyin_conversation_not_allowed');

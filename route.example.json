@@ -6,5 +6,16 @@
   "senderUid": "0",
   "group": "测试群",
   "thread": "从 OneBots 获取群会话 ID",
-  "groupMarker": "群内近期已有的一条唯一纯文字"
+  "groupMarker": "群内近期已有的一条唯一纯文字",
+  "selfEcho": {
+    "enabled": false,
+    "senderUid": "",
+    "senderName": "",
+    "prefix": ""
+  },
+  "privatePeers": [],
+  "triggerKeywords": [
+    "@你的机器人昵称"
+  ],
+  "outgoingPrefix": ""
 }

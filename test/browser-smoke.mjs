@@ -1,5 +1,14 @@
 import { strict as assert } from 'node:assert';
-import { launchProfile, submitImage, submitText, verifyGroup } from '../src/browser.mjs';
+import {
+    detectPageBlocker,
+    dismissTransientPopups,
+    isChatSessionHealthy,
+    launchProfile,
+    openPinnedGroupOnChat,
+    submitImage,
+    submitText,
+    verifyGroup,
+} from '../src/browser.mjs';
 
 const group = '群 [1]';
 const peerName = '私聊好友A';
@@ -43,6 +52,7 @@ const groupHtml = '<div id="row-group" data-e2e="conversation-item" class="conve
     '});' +
     'document.querySelector("svg").addEventListener("click",()=>{' +
     'if(window.ignoreSvgClick)return;' +
+    'if(window.requireKeydown&&!window.sawRealKeydown)return;' +
     'const editor=document.querySelector("[contenteditable]");window.sent=editor.innerText;editor.innerText=""' +
     '});' +
     'document.querySelector("input[type=file]").addEventListener("change",e=>{' +
@@ -52,7 +62,8 @@ const groupHtml = '<div id="row-group" data-e2e="conversation-item" class="conve
     'window.sentImage=window.preview;e.currentTarget.parentElement.hidden=true;' +
     '});' +
     'document.querySelector("[contenteditable]").addEventListener("keydown",e=>{' +
-    'if(e.key==="Enter"&&!window.ignoreEnter){' +
+    'if(e.key&&e.key.length===1&&!e.ctrlKey&&!e.metaKey)window.sawRealKeydown=true;' +
+    'if(e.key==="Enter"&&!window.ignoreEnter&&(!window.requireKeydown||window.sawRealKeydown)){' +
     'e.preventDefault();const editor=e.currentTarget;window.sent=editor.innerText;editor.innerText=""' +
     '}' +
     '});</script>';
@@ -140,16 +151,57 @@ try {
     assert.equal(await page.evaluate(() => window.sent), '回车兜底测试');
     assert.equal(diag?.usedFallback, 'enter');
 
+    let retypeDiag;
+    await page.evaluate(() => {
+        window.ignoreSvgClick = false;
+        window.ignoreEnter = false;
+        window.requireKeydown = true;
+        window.sawRealKeydown = false;
+        window.sent = '';
+    });
+    await submitText(page, route, 'retype兜底', {
+        verifiedHeader,
+        onSubmitDiag: info => { retypeDiag = info; },
+    });
+    assert.equal(await page.evaluate(() => window.sent), 'retype兜底');
+    assert.equal(retypeDiag?.usedFallback, 'retype');
+    assert.equal(retypeDiag?.insertMethod, 'type');
+    await page.evaluate(() => { window.requireKeydown = false; });
+
     await page.evaluate(() => { window.ignoreSvgClick = true; window.ignoreEnter = true; });
     await assert.rejects(
         submitText(page, route, '无法清空测试', { verifiedHeader }),
-        /message_submit_not_cleared/,
+        error => error?.message === 'message_submit_not_cleared' && error?.editorUnchanged === true,
     );
     await page.evaluate(() => {
         window.ignoreSvgClick = false;
         window.ignoreEnter = false;
         document.querySelector('[contenteditable]').innerText = '';
     });
+
+    const beforeHealthNavs = navigations;
+    assert.equal(await isChatSessionHealthy(page, route, ['最近群消息一', '最近群消息二']), true);
+    assert.equal(navigations, beforeHealthNavs);
+
+    // Simulate Douyin rendering emoji as <img> nodes splitting the message text.
+    await page.evaluate(() => {
+        document.querySelector('.messageMessageListlist').innerHTML =
+            '<p><span>（鱼）今天心情很好</span><img alt="🐟"><span>准备睡午觉</span></p>' +
+            '<p><span>（鱼）刚刚发了表情包</span><img alt="😤"><span>别催啦</span></p>';
+    });
+    const emojiRoute = { ...route, groupMarker: '已滑出窗口的旧标记' };
+    const emojiAnchors = ['（鱼）今天心情很好🐟准备睡午觉', '（鱼）刚刚发了表情包😤别催啦'];
+    assert.equal(await isChatSessionHealthy(page, emojiRoute, emojiAnchors), true);
+    await submitText(page, emojiRoute, '表情锚点测试', {
+        verifiedHeader,
+        anchors: emojiAnchors,
+    });
+    assert.equal(await page.evaluate(() => window.sent), '表情锚点测试');
+    assert.equal(navigations, beforeHealthNavs);
+    await page.evaluate((m) => {
+        document.querySelector('.messageMessageListlist').innerHTML =
+            '<p>' + m + '</p><p>最近群消息一</p><p>最近群消息二</p>';
+    }, marker);
 
     const beforeSwitchNavs = navigations;
     await submitText(page, route, '私聊切换测试', {
@@ -167,7 +219,55 @@ try {
     });
     assert.equal(navigations, beforeSwitchNavs);
     assert.equal(await page.evaluate(() => window.sent), '切回群聊测试');
-    console.log('离线浏览器检查通过：确认连续发送复用群页、输入/清空校验、回车兜底、群/私聊同页切换及群页变化后重验。');
+
+    // Verify stamped hot-path skips bubble re-scan and uses merged single evaluate pre-check.
+    await submitText(page, route, '热聊盖章极速测试', {
+        verifiedHeader,
+        sessionVerified: true,
+        preferChatOnly: true,
+    });
+    assert.equal(navigations, beforeSwitchNavs);
+    assert.equal(await page.evaluate(() => window.sent), '热聊盖章极速测试');
+
+    // Verify "登录后查看更多" does NOT false-trigger NEED_LOGIN when chat page is active.
+    await page.evaluate(() => {
+        const footer = document.createElement('div');
+        footer.id = 'benign-footer';
+        footer.textContent = '登录后查看更多精彩内容';
+        document.body.appendChild(footer);
+    });
+    assert.equal(await detectPageBlocker(page), null);
+
+    // Verify popup dismissal closes "是否保存登录信息？".
+    await page.evaluate(() => {
+        const modal = document.createElement('div');
+        modal.id = 'save-login-modal';
+        modal.className = 'semi-modal-content';
+        modal.innerHTML = '<div>是否保存登录信息？</div><button id="dismiss-save">以后再说</button>';
+        document.body.appendChild(modal);
+        document.getElementById('dismiss-save').addEventListener('click', () => modal.remove());
+    });
+    assert.equal(await dismissTransientPopups(page), true);
+    assert.equal(await page.evaluate(() => Boolean(document.getElementById('save-login-modal'))), false);
+
+    // Verify RISK_CONTROL takes priority over NEED_LOGIN.
+    await page.evaluate(() => {
+        const modal = document.createElement('div');
+        modal.id = 'risk-modal';
+        modal.className = 'semi-modal-content';
+        modal.textContent = '请完成安全验证，拖动滑块继续';
+        document.body.appendChild(modal);
+    });
+    await assert.rejects(detectPageBlocker(page), err => err?.code === 'RISK_CONTROL');
+    await page.evaluate(() => document.getElementById('risk-modal')?.remove());
+
+    // Verify openPinnedGroupOnChat opens /chat directly without visiting /user/self.
+    const beforePinnedNavs = navigations;
+    await page.goto('about:blank');
+    await openPinnedGroupOnChat(page, route, ['最近群消息一', '最近群消息二']);
+    assert.equal(navigations, beforePinnedNavs + 1);
+
+    console.log('离线浏览器检查通过：确认连续发送复用群页、输入/清空校验、回车兜底、热聊盖章、弹窗关闭、风控检测及直开置顶群。');
 } finally {
     await browser.close();
 }
