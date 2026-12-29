@@ -59,7 +59,14 @@ const groupHtml = '<div id="row-group" data-e2e="conversation-item" class="conve
     'window.preview=e.currentTarget.files[0].name;document.querySelector(".semi-modal-content").hidden=false;' +
     '});' +
     'document.querySelector(".MsgInputSendFileModalbtnSure").addEventListener("click",e=>{' +
+    'if(window.ignoreAllImageClicks)return;' +
+    'if(window.ignoreTrustedImageClick&&e.isTrusted)return;' +
     'window.sentImage=window.preview;e.currentTarget.parentElement.hidden=true;' +
+    '});' +
+    'document.querySelector(".MsgInputSendFileModalbtnSure").addEventListener("keydown",e=>{' +
+    'if(e.key==="Enter"&&!window.ignoreAllImageClicks){' +
+    'window.sentImage=window.preview;e.currentTarget.parentElement.hidden=true;' +
+    '}' +
     '});' +
     'document.querySelector("[contenteditable]").addEventListener("keydown",e=>{' +
     'if(e.key&&e.key.length===1&&!e.ctrlKey&&!e.metaKey)window.sawRealKeydown=true;' +
@@ -260,6 +267,36 @@ try {
     });
     await assert.rejects(detectPageBlocker(page), err => err?.code === 'RISK_CONTROL');
     await page.evaluate(() => document.getElementById('risk-modal')?.remove());
+
+    // Verify submitImage js-pointer fallback when normal trusted click is swallowed.
+    let imgFallbackDiag;
+    await page.evaluate(() => {
+        window.ignoreTrustedImageClick = true;
+        window.ignoreAllImageClicks = false;
+        window.sentImage = '';
+    });
+    await submitImage(page, route, image, {
+        verifiedHeader,
+        onSubmitDiag: info => { imgFallbackDiag = info; },
+    });
+    assert.equal(await page.evaluate(() => window.sentImage), image.name);
+    assert.equal(imgFallbackDiag?.usedFallback, 'js-pointer');
+    assert.equal(imgFallbackDiag?.modalClosed, true);
+
+    // Verify submitImage throws image_submit_not_cleared with modalStillOpen when modal never closes.
+    await page.evaluate(() => {
+        window.ignoreTrustedImageClick = false;
+        window.ignoreAllImageClicks = true;
+        window.sentImage = '';
+    });
+    await assert.rejects(
+        submitImage(page, route, image, { verifiedHeader }),
+        error => error?.message === 'image_submit_not_cleared' && error?.modalStillOpen === true,
+    );
+    await page.evaluate(() => {
+        window.ignoreAllImageClicks = false;
+        document.querySelector('.semi-modal-content').hidden = true;
+    });
 
     // Verify openPinnedGroupOnChat opens /chat directly without visiting /user/self.
     const beforePinnedNavs = navigations;

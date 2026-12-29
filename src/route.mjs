@@ -609,6 +609,26 @@ async function sendViaBrowser(route, target, text, image) {
                     }
                     canRetryUnclear = true;
                 }
+                if (image && attempt === 0 && error?.message === 'image_submit_not_cleared'
+                    && error?.modalStillOpen === true && baseline && digest) {
+                    const checkStart = error.submittedAt ?? submitStart;
+                    for (let check = 0; check < 3; check += 1) {
+                        const probe = receipts.findImage(digest, checkStart, baseline, target.thread);
+                        if (probe.state === 'restricted') {
+                            selfTracker.markBotSent(probe.id, inFlightToken);
+                            const shot = await captureBlockerScreenshot(page, 'last-7523.png');
+                            circuitBreaker.trip('7523_RESTRICTED', shot);
+                            throw new Error('group_visibility_restricted');
+                        }
+                        if (probe.state === 'accepted') {
+                            selfTracker.markBotSent(probe.id, inFlightToken);
+                            touchIdleTimer();
+                            return probe.id;
+                        }
+                        if (check < 2) await sleep(200);
+                    }
+                    canRetryUnclear = true;
+                }
                 if (inFlightToken) {
                     selfTracker.releaseToken(inFlightToken);
                     inFlightToken = null;
@@ -665,11 +685,15 @@ async function sendViaBrowser(route, target, text, image) {
             pollAttempt += 1;
         } while (Date.now() < deadline);
         selfTracker.releaseToken(inFlightToken);
+        const timeoutShot = browserSession?.page
+            ? await captureBlockerScreenshot(browserSession.page, 'last-receipt-timeout.png')
+            : null;
         console.warn('[douyin-web] Delivery receipt timeout:', {
             kind: target.kind,
             ...(image ? { imageBytes: image.buffer.length } : { textLen: text.length }),
             waitedMs: Date.now() - submittedAt,
             attempt,
+            screenshot: timeoutShot,
             ...(submitDiag ?? {}),
         });
         throw new Error('group_delivery_unknown');

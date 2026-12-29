@@ -1,5 +1,19 @@
 # 更新记录
 
+## 2026-12-29
+
+### 图片提交弹窗兜底加固与安全重试
+
+- **图片发送加固 (`src/browser.mjs`)**：
+  - `shouldAbortRequest` 显式放行 `blob:` 与 `data:` URL，避免资源拦截影响本地图片预览。
+  - `submitImage` 补全与 `submitText` 同等级的提交确认：点击前等待「发送（1）」按钮就绪且非禁用并等待 2 个渲染帧；点击后校验弹窗关闭，未关时依次自动切 `js-pointer` 完整指针事件链 → `force-click` → `Enter` 兜底；全部失败时输出按钮诊断、保存 `last-image-submit-fail.png` 并抛出 `image_submit_not_cleared`。
+  - 补全 `onSubmitDiag` 上报，日志可完整记录发图复用与兜底信息。
+- **发图安全重试与超时抓图 (`src/route.mjs`)**：
+  - 捕获 `image_submit_not_cleared`（`modalStillOpen: true`）时先查询 SQLite 回执确认未发出，避免重复发图，确认未发后安全重开页面重试 1 次。
+  - 发生回执超时（`Delivery receipt timeout`）时顺手保存 `last-receipt-timeout.png` 现场截图便于定位。
+- **回归测试 (`test/browser-smoke.mjs`)**：
+  - 新增离线真实 Chromium 场景：验证普通点击被吞时 `submitImage` 自动切 `js-pointer` 关闭弹窗，以及弹窗卡死时准确抛出 `image_submit_not_cleared`。
+
 ## 2026-12-28
 
 ### 性能优化、风控熔断与生产隔离升级

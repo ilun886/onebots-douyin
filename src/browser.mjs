@@ -56,10 +56,12 @@ const riskControlPattern = /(安全验证|完成验证|验证身份|拖动滑块
 const needLoginPattern = /(扫码登录|验证码登录|密码登录)/;
 
 function shouldAbortRequest(request) {
+    const url = request.url();
+    if (url.startsWith('blob:') || url.startsWith('data:')) return false;
     const type = request.resourceType();
     if (blockedResourceTypes.has(type)) return true;
     try {
-        const host = new URL(request.url()).hostname.toLowerCase();
+        const host = new URL(url).hostname.toLowerCase();
         if (analyticsHosts.has(host)) return true;
     } catch {
         // Ignore malformed URLs.
@@ -775,8 +777,71 @@ async function encodeGifAsPng(page, gif) {
     return { name: 'onebots-image.png', mimeType: 'image/png', buffer };
 }
 
+async function waitForConfirmReady(page, confirm, timeoutMs, signal) {
+    const ready = await pollUntil(
+        page,
+        async () => {
+            if (await confirm.count() !== 1) return false;
+            return confirm.first().evaluate(el => {
+                const txt = String(el.innerText ?? '').trim();
+                if (txt !== '发送（1）') return false;
+                if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                if (el.classList.contains('semi-button-disabled') || el.classList.contains('semi-button-loading')) {
+                    return false;
+                }
+                const style = window.getComputedStyle(el);
+                return style.pointerEvents !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+            });
+        },
+        timeoutMs,
+        signal,
+        40,
+    );
+    if (!ready) return false;
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))).catch(() => {});
+    return true;
+}
+
+async function waitForModalClosed(page, confirm, timeoutMs, signal) {
+    return pollUntil(
+        page,
+        async () => (await confirm.count()) === 0,
+        timeoutMs,
+        signal,
+        50,
+    );
+}
+
+async function collectImageModalDiag(page) {
+    try {
+        return await page.evaluate(() => {
+            const btns = [...document.querySelectorAll('.semi-modal-content button.MsgInputSendFileModalbtnSure')];
+            const btn = btns[0];
+            if (!btn) return { count: 0 };
+            const rect = btn.getBoundingClientRect();
+            const style = window.getComputedStyle(btn);
+            const cx = Math.round(rect.left + rect.width / 2);
+            const cy = Math.round(rect.top + rect.height / 2);
+            const hit = document.elementFromPoint(cx, cy);
+            return {
+                count: btns.length,
+                text: String(btn.innerText ?? '').trim(),
+                disabled: Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true'),
+                classes: String(btn.className ?? '').slice(0, 100),
+                opacity: style.opacity,
+                pointerEvents: style.pointerEvents,
+                rect: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) },
+                topAtCenter: hit ? `${hit.tagName.toLowerCase()}.${String(hit.className?.baseVal ?? hit.className ?? '').trim().slice(0, 60)}` : null,
+                hitInsideBtn: Boolean(hit && (btn === hit || btn.contains(hit) || hit.contains(btn))),
+            };
+        });
+    } catch (error) {
+        return { diagError: error?.message || String(error) };
+    }
+}
+
 export async function submitImage(page, route, image, options = {}) {
-    const { target, headerPattern } = await resolveSubmissionTarget(page, route, options);
+    const { target, headerPattern, reused } = await resolveSubmissionTarget(page, route, options);
     const file = image.mimeType === 'image/gif' ? await encodeGifAsPng(page, image) : image;
     const editor = page.locator(editorSelector).filter({ visible: true });
     const upload = page.locator(
@@ -789,12 +854,63 @@ export async function submitImage(page, route, image, options = {}) {
     if (!await conversationMatches(page, target.name, headerPattern)) throw new Error('conversation_changed');
     await upload.setInputFiles(file, { timeout: 3000 });
     await confirm.waitFor({ state: 'visible', timeout: 5000 });
-    if ((await confirm.innerText()).trim() !== '发送（1）') throw new Error('image_preview_not_verified');
+    if (!await waitForConfirmReady(page, confirm, 2500, options.signal)) {
+        throw new Error('image_preview_not_verified');
+    }
     if (!await conversationMatches(page, target.name, headerPattern)) throw new Error('conversation_changed');
     options.signal?.throwIfAborted();
     options.beforeClick?.(file);
     const submittedAt = Date.now();
-    await confirm.click({ timeout: 3000 });
+
+    let usedFallback = null;
+    await confirm.click({ timeout: 3000 }).catch(() => {});
+    let closed = await waitForModalClosed(page, confirm, 900, options.signal);
+
+    if (!closed) {
+        if (!await conversationMatches(page, target.name, headerPattern)) {
+            throw new Error('conversation_changed');
+        }
+        usedFallback = 'js-pointer';
+        await dispatchPointerClick(confirm, true).catch(() => {});
+        closed = await waitForModalClosed(page, confirm, 800, options.signal);
+    }
+    if (!closed) {
+        if (!await conversationMatches(page, target.name, headerPattern)) {
+            throw new Error('conversation_changed');
+        }
+        usedFallback = 'force-click';
+        await confirm.click({ force: true, timeout: 3000 }).catch(() => {});
+        closed = await waitForModalClosed(page, confirm, 800, options.signal);
+    }
+    if (!closed) {
+        if (!await conversationMatches(page, target.name, headerPattern)) {
+            throw new Error('conversation_changed');
+        }
+        usedFallback = 'enter';
+        await confirm.focus({ timeout: 1500 }).catch(() => {});
+        await page.keyboard.press('Enter').catch(() => {});
+        closed = await waitForModalClosed(page, confirm, 700, options.signal);
+    }
+    if (!closed) {
+        const modalDiag = await collectImageModalDiag(page);
+        const screenshot = await captureBlockerScreenshot(page, 'last-image-submit-fail.png');
+        await detectPageBlocker(page);
+        console.warn('[douyin-web] Image confirm modal did not close after submit:', {
+            reused, usedFallback, pngBytes: file.buffer.length, screenshot, modalDiag,
+        });
+        const error = new Error('image_submit_not_cleared');
+        error.modalStillOpen = true;
+        error.submittedAt = submittedAt;
+        throw error;
+    }
+
+    options.onSubmitDiag?.({
+        reused,
+        usedFallback,
+        modalClosed: true,
+        pngBytes: file.buffer.length,
+        kind: target.kind,
+    });
     return submittedAt;
 }
 
