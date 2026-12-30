@@ -9,7 +9,7 @@ import { isolatedAccountDir, patchAdapter } from '../src/adapter-patch.mjs';
 import { decodeOutgoingImage } from '../src/image.mjs';
 import { classifyReceipt, openReceipts } from '../src/receipt.mjs';
 import { classifyText } from '../src/text.mjs';
-import { applyOutgoingPrefix, allowIncomingNotice, buildSelfEchoEvent, computeSendPaceDelayMs, createCircuitBreaker, createImageIntervalGate, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, prepareIncomingMessage, receiptPollDelay, withTimeout } from '../src/route.mjs';
+import { applyOutgoingPrefix, allowIncomingNotice, buildSelfEchoEvent, computeSendPaceDelayMs, createCircuitBreaker, createImageIntervalGate, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, prepareIncomingMessage, receiptPollDelay, resolveUserAlias, withTimeout } from '../src/route.mjs';
 
 process.env.DOUYIN_ISOLATED_ACCOUNT = 'personal';
 
@@ -459,4 +459,37 @@ test('createImageIntervalGate enforces random 1~2 minute cooldown between Douyin
 
     clock += 240_000;
     assert.equal(gate.check().allowed, true);
+});
+
+test('prepareIncomingMessage maps numeric sender names and @ mention targets via userAliases', async () => {
+    const aliases = {
+        '2577669953961165': '秋雨',
+        '11727910728': '昊',
+        '17366939989': '昊',
+        '3207689626457675': '鱼',
+    };
+    assert.equal(resolveUserAlias(aliases, { source: '11727910728', number: 17366939989 }), '昊');
+    assert.equal(resolveUserAlias(aliases, '999999999'), '');
+
+    const event = {
+        raw_event: { senderUid: '2577669953961165' },
+        sender: { id: { source: '2577669953961165', number: 22185973363 }, name: '2577669953961165' },
+        message: [
+            { type: 'at', data: { qq: { source: '11727910728', number: 17366939989 } } },
+            { type: 'text', data: { text: ' 累了' } },
+        ],
+    };
+    const out = await prepareIncomingMessage('personal', event, { aliases });
+    assert.equal(out.sender.name, '秋雨');
+    assert.equal(out.message[0].data.name, '昊');
+    assert.deepEqual(out.message[0].data.qq, { source: '11727910728', number: 17366939989 });
+
+    // Unknown sender stays untouched without throwing.
+    const unknownEvent = {
+        raw_event: { senderUid: '888888888' },
+        sender: { id: { source: '888888888', number: 12345 }, name: '888888888' },
+        message: [{ type: 'text', data: { text: '你好' } }],
+    };
+    const outUnknown = await prepareIncomingMessage('personal', unknownEvent, { aliases });
+    assert.equal(outUnknown.sender.name, '888888888');
 });

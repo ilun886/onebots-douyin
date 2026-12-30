@@ -51,6 +51,21 @@ function normalizePrivatePeers(rawPeers) {
     return peers;
 }
 
+export function normalizeUserAliases(rawAliases, rawPeers = []) {
+    const aliases = {};
+    for (const peer of normalizePrivatePeers(rawPeers)) {
+        aliases[peer.peerUid] = peer.name;
+    }
+    if (rawAliases && typeof rawAliases === 'object' && !Array.isArray(rawAliases)) {
+        for (const [rawKey, rawVal] of Object.entries(rawAliases)) {
+            const key = String(rawKey ?? '').trim();
+            const val = typeof rawVal === 'string' ? rawVal.replace(/[\r\n]/g, '').trim() : '';
+            if (key && val) aliases[key] = val;
+        }
+    }
+    return aliases;
+}
+
 function normalizeSelfEcho(raw) {
     if (!raw || typeof raw !== 'object' || raw.enabled !== true) {
         return { enabled: false, senderUid: '', senderName: '', prefix: '' };
@@ -96,6 +111,7 @@ export function requireRoute(route) {
         throw new Error('Set the isolated account, sender UID, group name, thread ID and group marker');
     }
     const privatePeers = normalizePrivatePeers(route.privatePeers);
+    const userAliases = normalizeUserAliases(route.userAliases, privatePeers);
     const selfEcho = normalizeSelfEcho(route.selfEcho);
     const triggerKeywords = normalizeTriggerKeywords(route.triggerKeywords);
     const outgoingPrefix = typeof route.outgoingPrefix === 'string'
@@ -103,6 +119,7 @@ export function requireRoute(route) {
     return {
         ...route,
         privatePeers,
+        userAliases,
         selfEcho,
         triggerKeywords,
         outgoingPrefix,

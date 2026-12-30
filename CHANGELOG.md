@@ -2,6 +2,13 @@
 
 ## 2026-12-30
 
+### 抖音群友昵称映射与 `@` 名称补全
+
+- **入站发送者与 `@` 提及人名映射 (`src/config.mjs`, `src/route.mjs`)**：
+  - 在 `douyin-web-route.json` 新增可选 `userAliases`（同时兼容 `privatePeers` 兜底），在 `prepareIncomingMessage()` 中将抖音纯数字 `sender.name` 自动替换为可读昵称，并为 `at` 消息段补全 `data.name`（及引用消息纯数字昵称兜底），让下游聊天历史与长期记忆准确区分群成员。
+- **单元测试 (`test/routing.test.mjs`)**：
+  - 新增 `userAliases` 发送者昵称、`at` 目标人名补全与陌生 UID 透传单测（共 23 项全部通过）。
+
 ### 抖音发图 1~2 分钟随机间隔节流
 
 - **抖音发图冷却门 (`src/route.mjs`, `src/install-manager-hook.mjs`)**：

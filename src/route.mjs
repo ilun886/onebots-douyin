@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { browserState, isolatedAlias, listAllowedTargets, normalizeTriggerKeywords, readRoute, requireRoute } from './config.mjs';
+import { browserState, isolatedAlias, listAllowedTargets, normalizeTriggerKeywords, normalizeUserAliases, readRoute, requireRoute } from './config.mjs';
 import { classifyText, normalizeText } from './text.mjs';
 import { openReceipts } from './receipt.mjs';
 import {
@@ -519,14 +519,38 @@ function parseReferenceHint(rawEvent) {
     return { nickname, text };
 }
 
-function normalizeReplySegment(segment, rawEvent) {
+export function resolveUserAlias(aliases, ...candidates) {
+    if (!aliases || typeof aliases !== 'object') return '';
+    for (const candidate of candidates) {
+        if (candidate === null || candidate === undefined) continue;
+        const values = typeof candidate === 'object'
+            ? [candidate.source, candidate.string, candidate.number]
+            : [candidate];
+        for (const value of values) {
+            if (value === null || value === undefined) continue;
+            const key = String(value).trim();
+            if (key && typeof aliases[key] === 'string' && aliases[key].trim()) {
+                return aliases[key].trim();
+            }
+        }
+    }
+    return '';
+}
+
+function normalizeReplySegment(segment, rawEvent, aliases = null) {
     const data = segment.data ?? {};
     const idObj = data.id ?? data.message_id;
     const rawId = (idObj && typeof idObj === 'object')
         ? (idObj.number ?? idObj.string ?? '')
         : (idObj ?? '');
     const idStr = String(rawId).trim();
-    const { nickname, text } = parseReferenceHint(rawEvent);
+    const hint = parseReferenceHint(rawEvent);
+    let nickname = hint.nickname;
+    if (!nickname || /^\d+$/.test(nickname)) {
+        const mapped = resolveUserAlias(aliases, rawEvent?.referenceInfo?.senderUid, nickname);
+        if (mapped) nickname = mapped;
+    }
+    const { text } = hint;
     if (/^-?\d+$/.test(idStr)) {
         return {
             type: 'reply',
@@ -569,12 +593,57 @@ export async function allowIncomingNotice(account, event) {
     }
 }
 
-export async function prepareIncomingMessage(account, event) {
+export async function prepareIncomingMessage(account, event, options = {}) {
     if (account !== isolatedAlias() || !Array.isArray(event.message)) return event;
+    let aliasMap = {};
+    if (options && Object.prototype.hasOwnProperty.call(options, 'aliases')) {
+        aliasMap = normalizeUserAliases(options.aliases);
+    } else {
+        try {
+            const settings = await readRoute();
+            aliasMap = normalizeUserAliases(settings?.userAliases, settings?.privatePeers);
+        } catch {
+            aliasMap = {};
+        }
+    }
+
+    let sender = event.sender;
+    if (sender && typeof sender === 'object') {
+        const currentName = typeof sender.name === 'string' ? sender.name.trim() : '';
+        if (!currentName || /^\d+$/.test(currentName)) {
+            const resolved = resolveUserAlias(
+                aliasMap,
+                event.raw_event?.senderUid,
+                sender.id,
+                currentName,
+            );
+            if (resolved) {
+                sender = { ...sender, name: resolved };
+            }
+        }
+    }
+
     const mapped = await Promise.all(event.message.map(async segment => {
         if (!segment || typeof segment !== 'object') return segment;
+        if (segment.type === 'at') {
+            const data = segment.data ?? {};
+            const currentAtName = typeof data.name === 'string' ? data.name.trim() : '';
+            if (!currentAtName || /^\d+$/.test(currentAtName)) {
+                const resolved = resolveUserAlias(
+                    aliasMap,
+                    data.qq,
+                    data.user_id,
+                    data.id,
+                    data.target,
+                );
+                if (resolved) {
+                    return { ...segment, data: { ...data, name: resolved } };
+                }
+            }
+            return segment;
+        }
         if (segment.type === 'reply') {
-            return normalizeReplySegment(segment, event.raw_event);
+            return normalizeReplySegment(segment, event.raw_event, aliasMap);
         }
         if (segment.type === 'image') {
             if (segment.data?.douyin?.skey) {
@@ -595,7 +664,11 @@ export async function prepareIncomingMessage(account, event) {
         }
         return segment;
     }));
-    return { ...event, message: mapped.filter(Boolean) };
+    return {
+        ...event,
+        ...(sender !== event.sender ? { sender } : {}),
+        message: mapped.filter(Boolean),
+    };
 }
 
 export function findAllowedTarget(settings, { sceneType = 'group', thread = null, peerUid = null } = {}) {
