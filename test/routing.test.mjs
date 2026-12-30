@@ -9,7 +9,7 @@ import { isolatedAccountDir, patchAdapter } from '../src/adapter-patch.mjs';
 import { decodeOutgoingImage } from '../src/image.mjs';
 import { classifyReceipt, openReceipts } from '../src/receipt.mjs';
 import { classifyText } from '../src/text.mjs';
-import { applyOutgoingPrefix, allowIncomingNotice, buildSelfEchoEvent, createCircuitBreaker, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, prepareIncomingMessage, receiptPollDelay, withTimeout } from '../src/route.mjs';
+import { applyOutgoingPrefix, allowIncomingNotice, buildSelfEchoEvent, computeSendPaceDelayMs, createCircuitBreaker, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, prepareIncomingMessage, receiptPollDelay, withTimeout } from '../src/route.mjs';
 
 process.env.DOUYIN_ISOLATED_ACCOUNT = 'personal';
 
@@ -380,4 +380,52 @@ test('prepareIncomingMessage normalizes reply segments and degrades unresolvable
     } finally {
         globalThis.fetch = origFetch;
     }
+});
+
+test('7523 circuit breaker cools down for fixed 2 minutes without escalation while risk control stays permanent', () => {
+    let clock = 1_000_000;
+    const breaker = createCircuitBreaker({
+        now: () => clock,
+        restrictedCooldownMs: () => 120_000,
+    });
+    breaker.trip('7523_RESTRICTED', '/data/douyin-web/last-7523.png');
+    assert.equal(breaker.isOpen(), true);
+    assert.equal(breaker.status().remainingMs, 120_000);
+
+    clock += 119_999;
+    assert.equal(breaker.isOpen(), true);
+
+    clock += 1;
+    assert.equal(breaker.isOpen(), false);
+    assert.equal(breaker.status().reason, null);
+
+    // Second 7523 stays fixed at 120_000ms (no backoff escalation).
+    breaker.trip('7523_RESTRICTED');
+    assert.equal(breaker.status().remainingMs, 120_000);
+    clock += 120_000;
+    assert.equal(breaker.isOpen(), false);
+
+    // RISK_CONTROL remains permanent until manual reset.
+    breaker.trip('RISK_CONTROL', '/data/douyin-web/last-blocker.png');
+    clock += 60 * 60 * 1000;
+    assert.equal(breaker.isOpen(), true);
+    assert.equal(breaker.status().cooldownUntil, null);
+    breaker.reset();
+    assert.equal(breaker.isOpen(), false);
+});
+
+test('computeSendPaceDelayMs adds random 1.5~2.5s buffer only for images or back-to-back sends', () => {
+    assert.equal(computeSendPaceDelayMs({ isImage: false, lastSendFinishedAt: 0, now: 10_000 }), 0);
+    assert.equal(computeSendPaceDelayMs({ isImage: true, lastSendFinishedAt: 0, now: 10_000 }), 0);
+    // Normal text with >= 2.5s natural gap -> 0ms extra wait.
+    assert.equal(computeSendPaceDelayMs({ isImage: false, lastSendFinishedAt: 10_000, now: 13_000, random: () => 0.5 }), 0);
+    // Back-to-back text (elapsed 200ms) -> 1500~2500 - 200 = 1300~2300ms.
+    assert.equal(computeSendPaceDelayMs({ isImage: false, lastSendFinishedAt: 10_000, now: 10_200, random: () => 0 }), 1300);
+    assert.equal(computeSendPaceDelayMs({ isImage: false, lastSendFinishedAt: 10_000, now: 10_200, random: () => 0.9999 }), 2300);
+    // Image sent immediately after text (elapsed 0ms) -> 1500~2500ms.
+    assert.equal(computeSendPaceDelayMs({ isImage: true, lastSendFinishedAt: 10_000, now: 10_000, random: () => 0 }), 1500);
+    assert.equal(computeSendPaceDelayMs({ isImage: true, lastSendFinishedAt: 10_000, now: 10_000, random: () => 0.5 }), 2000);
+    assert.equal(computeSendPaceDelayMs({ isImage: true, lastSendFinishedAt: 10_000, now: 10_000, random: () => 0.9999 }), 2500);
+    // Image sent after >= 2.5s gap -> 0ms extra wait.
+    assert.equal(computeSendPaceDelayMs({ isImage: true, lastSendFinishedAt: 10_000, now: 12_600, random: () => 0.9999 }), 0);
 });

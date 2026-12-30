@@ -2,6 +2,15 @@
 
 ## 2026-12-30
 
+### 7523 固定 2 分钟自动恢复与发图/连发随机缓冲
+
+- **`7523` 固定 2 分钟自动冷静恢复 (`src/route.mjs`, `src/install-manager-hook.mjs`)**：
+  - 区分熔断等级：`7523_RESTRICTED` 触发后关浏览器固定冷静 **2 分钟**（不递增，支持 `DOUYIN_7523_COOLDOWN_MS` 配置），到期自动合闸恢复发送；`RISK_CONTROL` 与 `NEED_LOGIN` 维持永久硬熔断等待人工处理。
+- **发图 / 背靠背连发随机缓冲 (`src/route.mjs`)**：
+  - 新增 `computeSendPaceDelayMs()`：仅在发图片或距上次发送完成不足 2.5 秒的背靠背场景下，随机补足 **`1.5 ~ 2.5 秒`** 间隔，并在 `Send timing` 中打印 `paceWaitMs`；不影响首条消息及已自然停顿的文字分段节奏。
+- **单元测试 (`test/routing.test.mjs`)**：
+  - 补齐 `7523` 固定 2 分钟自愈与随机节流单测（共 21 项全部通过）。
+
 ### 入站引用回复、收藏表情识图与空回显过滤修复
 
 - **过滤冗余 `message.update` 通知 (`src/adapter-patch.mjs`, `src/route.mjs`)**：

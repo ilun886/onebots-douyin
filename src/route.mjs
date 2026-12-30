@@ -22,6 +22,9 @@ const browserReadyTimeoutMs = browserLaunchTimeoutMs + browserVerifyTimeoutMs;
 const browserSubmitTimeoutMs = 45 * 1000;
 const browserCloseTimeoutMs = 5 * 1000;
 const defaultIdleTimeoutMs = 12 * 60 * 1000;
+const defaultRestrictedCooldownMs = 2 * 60 * 1000;
+const sendPaceMinMs = 1500;
+const sendPaceMaxMs = 2500;
 const receiptPollDelaysMs = [50, 80, 120, 180, 250, 400];
 const maxSendQueueDepth = 20;
 const maxTrackedIds = 1000;
@@ -32,27 +35,74 @@ function getIdleTimeoutMs() {
     return Number.isFinite(raw) && raw >= 60 * 1000 ? raw : defaultIdleTimeoutMs;
 }
 
-export function createCircuitBreaker() {
-    let state = { open: false, reason: null, trippedAt: null, screenshot: null };
+function getRestrictedCooldownMs() {
+    const raw = Number(process.env.DOUYIN_7523_COOLDOWN_MS);
+    return Number.isFinite(raw) && raw >= 5 * 1000 ? raw : defaultRestrictedCooldownMs;
+}
+
+export function computeSendPaceDelayMs({
+    isImage = false,
+    lastSendFinishedAt = 0,
+    now = Date.now(),
+    random = Math.random,
+} = {}) {
+    if (!Number.isFinite(lastSendFinishedAt) || lastSendFinishedAt <= 0) return 0;
+    const elapsed = Math.max(0, now - lastSendFinishedAt);
+    if (!isImage && elapsed >= sendPaceMaxMs) return 0;
+    const r = Math.min(1, Math.max(0, Number(random()) || 0));
+    const targetGap = sendPaceMinMs + Math.floor(r * (sendPaceMaxMs - sendPaceMinMs + 1));
+    return Math.max(0, targetGap - elapsed);
+}
+
+export function createCircuitBreaker({
+    now = () => Date.now(),
+    restrictedCooldownMs = () => getRestrictedCooldownMs(),
+} = {}) {
+    let state = { open: false, reason: null, trippedAt: null, cooldownUntil: null, screenshot: null };
+    const maybeAutoRecover = () => {
+        if (state.open && state.cooldownUntil != null && now() >= state.cooldownUntil) {
+            const prevReason = state.reason;
+            state = { open: false, reason: null, trippedAt: null, cooldownUntil: null, screenshot: null };
+            console.info(`[douyin-web] ${prevReason} cooldown expired; resuming sending automatically`);
+        }
+    };
     return {
         isOpen() {
+            maybeAutoRecover();
             return state.open;
         },
         status() {
-            return { ...state };
+            maybeAutoRecover();
+            const remainingMs = state.open && state.cooldownUntil != null
+                ? Math.max(0, state.cooldownUntil - now())
+                : null;
+            return { ...state, remainingMs };
         },
         trip(reason, screenshot = null) {
+            const trippedAt = now();
+            const normalized = String(reason || 'UNKNOWN');
+            const cooldownUntil = normalized === '7523_RESTRICTED'
+                ? trippedAt + restrictedCooldownMs()
+                : null;
             state = {
                 open: true,
-                reason: String(reason || 'UNKNOWN'),
-                trippedAt: Date.now(),
+                reason: normalized,
+                trippedAt,
+                cooldownUntil,
                 screenshot,
             };
-            console.error('[douyin-web] CIRCUIT BREAKER TRIPPED (sending paused):', state);
+            if (cooldownUntil != null) {
+                console.warn('[douyin-web] 7523 cooldown active (auto-resume in 2m):', {
+                    ...state,
+                    resumeAt: new Date(cooldownUntil).toISOString(),
+                });
+            } else {
+                console.error('[douyin-web] CIRCUIT BREAKER TRIPPED (sending paused):', state);
+            }
             return state;
         },
         reset() {
-            state = { open: false, reason: null, trippedAt: null, screenshot: null };
+            state = { open: false, reason: null, trippedAt: null, cooldownUntil: null, screenshot: null };
         },
     };
 }
@@ -118,6 +168,7 @@ function forceKillProfileChromium() {
 
 let sendQueue = Promise.resolve();
 let queuedSends = 0;
+let lastSendFinishedAt = 0;
 let browserSession;
 let browserClosing = Promise.resolve();
 let idleSleepTimer = null;
@@ -600,6 +651,7 @@ async function sendViaBrowser(route, target, text, image) {
             ? groupAnchors : receipts.recentAnchors(10, target.thread);
         const submit = image ? submitImage : submitText;
         const sendStartedAt = Date.now();
+        let paceWaitMs = 0;
         let readyMs = 0;
         let submitMs = 0;
         let digest;
@@ -607,6 +659,18 @@ async function sendViaBrowser(route, target, text, image) {
         let submitDiag = null;
         let submittedAt;
         let attempt = 0;
+
+        if (circuitBreaker.isOpen()) {
+            throw new Error('circuit_breaker_open:' + circuitBreaker.status().reason);
+        }
+        paceWaitMs = computeSendPaceDelayMs({
+            isImage: Boolean(image),
+            lastSendFinishedAt,
+            now: Date.now(),
+        });
+        if (paceWaitMs > 0) {
+            await sleep(paceWaitMs);
+        }
 
         for (; attempt < 2; attempt += 1) {
             if (circuitBreaker.isOpen()) {
@@ -757,6 +821,7 @@ async function sendViaBrowser(route, target, text, image) {
             }
             if (result.state === 'accepted') {
                 selfTracker.markBotSent(result.id, inFlightToken);
+                lastSendFinishedAt = Date.now();
                 touchIdleTimer();
                 console.info('[douyin-web] Send timing:', {
                     kind: target.kind,
@@ -764,6 +829,7 @@ async function sendViaBrowser(route, target, text, image) {
                     reused: submitDiag?.reused ?? null,
                     fallback: submitDiag?.usedFallback ?? null,
                     attempt,
+                    paceWaitMs,
                     readyMs,
                     submitMs,
                     receiptMs: Date.now() - receiptStart,
