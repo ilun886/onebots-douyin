@@ -21,7 +21,7 @@ const withAlias = replaceOnce(
     environmentSource,
     '    result.NODE_ENV = "production";',
     '    result.NODE_ENV = "production";\n' +
-        '    for (const key of ["HOME", "NODE_OPTIONS", "DOUYIN_ISOLATED_ACCOUNT", "DOUYIN_DATA_ROOT", "DOUYIN_CHROMIUM", "DOUYIN_IDLE_TIMEOUT_MS", "DOUYIN_7523_COOLDOWN_MS"]) {\n' +
+        '    for (const key of ["HOME", "NODE_OPTIONS", "DOUYIN_ISOLATED_ACCOUNT", "DOUYIN_DATA_ROOT", "DOUYIN_CHROMIUM", "DOUYIN_IDLE_TIMEOUT_MS", "DOUYIN_7523_COOLDOWN_MS", "DOUYIN_IMAGE_MIN_INTERVAL_MS", "DOUYIN_IMAGE_MAX_INTERVAL_MS"]) {\n' +
         '        if (process.env[key] !== undefined) result[key] = process.env[key];\n' +
         '    }',
 );

@@ -23,6 +23,8 @@ const browserSubmitTimeoutMs = 45 * 1000;
 const browserCloseTimeoutMs = 5 * 1000;
 const defaultIdleTimeoutMs = 12 * 60 * 1000;
 const defaultRestrictedCooldownMs = 2 * 60 * 1000;
+const defaultImageMinIntervalMs = 60 * 1000;
+const defaultImageMaxIntervalMs = 120 * 1000;
 const sendPaceMinMs = 1500;
 const sendPaceMaxMs = 2500;
 const receiptPollDelaysMs = [50, 80, 120, 180, 250, 400];
@@ -39,6 +41,40 @@ function getRestrictedCooldownMs() {
     const raw = Number(process.env.DOUYIN_7523_COOLDOWN_MS);
     return Number.isFinite(raw) && raw >= 5 * 1000 ? raw : defaultRestrictedCooldownMs;
 }
+
+function getImageIntervalRangeMs() {
+    const rawMin = Number(process.env.DOUYIN_IMAGE_MIN_INTERVAL_MS);
+    const rawMax = Number(process.env.DOUYIN_IMAGE_MAX_INTERVAL_MS);
+    const minMs = Number.isFinite(rawMin) && rawMin >= 0 ? rawMin : defaultImageMinIntervalMs;
+    const maxMs = Number.isFinite(rawMax) && rawMax >= minMs ? rawMax : Math.max(minMs, defaultImageMaxIntervalMs);
+    return { minMs, maxMs };
+}
+
+export function createImageIntervalGate({
+    now = () => Date.now(),
+    random = Math.random,
+    rangeMs = () => getImageIntervalRangeMs(),
+} = {}) {
+    let nextAllowedAt = 0;
+    return {
+        check(current = now()) {
+            const remainingMs = Math.max(0, nextAllowedAt - current);
+            return { allowed: remainingMs === 0, remainingMs, nextAllowedAt };
+        },
+        record(baseTime = now()) {
+            const { minMs, maxMs } = rangeMs();
+            const r = Math.min(1, Math.max(0, Number(random()) || 0));
+            const gapMs = minMs + Math.floor(r * (maxMs - minMs + 1));
+            nextAllowedAt = Math.max(nextAllowedAt, baseTime + gapMs);
+            return { nextAllowedAt, gapMs };
+        },
+        reset() {
+            nextAllowedAt = 0;
+        },
+    };
+}
+
+const imageIntervalGate = createImageIntervalGate();
 
 export function computeSendPaceDelayMs({
     isImage = false,
@@ -663,6 +699,17 @@ async function sendViaBrowser(route, target, text, image) {
         if (circuitBreaker.isOpen()) {
             throw new Error('circuit_breaker_open:' + circuitBreaker.status().reason);
         }
+        if (image) {
+            const gate = imageIntervalGate.check(sendStartedAt);
+            if (!gate.allowed) {
+                console.info('[douyin-web] Skipping image during 1-2m interval cooldown:', {
+                    target: target.name,
+                    remainingMs: gate.remainingMs,
+                    nextAllowedAt: new Date(gate.nextAllowedAt).toISOString(),
+                });
+                return `douyin-image-throttled:${sendStartedAt}`;
+            }
+        }
         paceWaitMs = computeSendPaceDelayMs({
             isImage: Boolean(image),
             lastSendFinishedAt,
@@ -773,11 +820,13 @@ async function sendViaBrowser(route, target, text, image) {
                         if (probe.state === 'restricted') {
                             selfTracker.markBotSent(probe.id, inFlightToken);
                             const shot = await captureBlockerScreenshot(page, 'last-7523.png');
-                            circuitBreaker.trip('7523_RESTRICTED', shot);
+                            const cb = circuitBreaker.trip('7523_RESTRICTED', shot);
+                            imageIntervalGate.record(cb.cooldownUntil ?? Date.now());
                             throw new Error('group_visibility_restricted');
                         }
                         if (probe.state === 'accepted') {
                             selfTracker.markBotSent(probe.id, inFlightToken);
+                            imageIntervalGate.record(Date.now());
                             touchIdleTimer();
                             return probe.id;
                         }
@@ -816,12 +865,15 @@ async function sendViaBrowser(route, target, text, image) {
                 const shot = browserSession?.page
                     ? await captureBlockerScreenshot(browserSession.page, 'last-7523.png')
                     : null;
-                circuitBreaker.trip('7523_RESTRICTED', shot);
+                const cb = circuitBreaker.trip('7523_RESTRICTED', shot);
+                if (image) imageIntervalGate.record(cb.cooldownUntil ?? Date.now());
                 throw new Error('group_visibility_restricted');
             }
             if (result.state === 'accepted') {
                 selfTracker.markBotSent(result.id, inFlightToken);
-                lastSendFinishedAt = Date.now();
+                const finishedAt = Date.now();
+                lastSendFinishedAt = finishedAt;
+                if (image) imageIntervalGate.record(finishedAt);
                 touchIdleTimer();
                 console.info('[douyin-web] Send timing:', {
                     kind: target.kind,
@@ -883,6 +935,16 @@ export async function trySendGroupMessage(account, sceneSource, message, sceneTy
     if (!target) throw new Error('douyin_conversation_not_allowed');
 
     if (Array.isArray(message) && message.length === 1 && message[0]?.type === 'image') {
+        const now = Date.now();
+        const gate = imageIntervalGate.check(now);
+        if (!gate.allowed) {
+            console.info('[douyin-web] Skipping image during 1-2m interval cooldown:', {
+                target: target.name,
+                remainingMs: gate.remainingMs,
+                nextAllowedAt: new Date(gate.nextAllowedAt).toISOString(),
+            });
+            return `douyin-image-throttled:${now}`;
+        }
         const image = decodeOutgoingImage(message[0]);
         return enqueueSend(() => sendViaBrowser(route, target, null, image));
     }

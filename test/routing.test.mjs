@@ -9,7 +9,7 @@ import { isolatedAccountDir, patchAdapter } from '../src/adapter-patch.mjs';
 import { decodeOutgoingImage } from '../src/image.mjs';
 import { classifyReceipt, openReceipts } from '../src/receipt.mjs';
 import { classifyText } from '../src/text.mjs';
-import { applyOutgoingPrefix, allowIncomingNotice, buildSelfEchoEvent, computeSendPaceDelayMs, createCircuitBreaker, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, prepareIncomingMessage, receiptPollDelay, withTimeout } from '../src/route.mjs';
+import { applyOutgoingPrefix, allowIncomingNotice, buildSelfEchoEvent, computeSendPaceDelayMs, createCircuitBreaker, createImageIntervalGate, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, prepareIncomingMessage, receiptPollDelay, withTimeout } from '../src/route.mjs';
 
 process.env.DOUYIN_ISOLATED_ACCOUNT = 'personal';
 
@@ -428,4 +428,35 @@ test('computeSendPaceDelayMs adds random 1.5~2.5s buffer only for images or back
     assert.equal(computeSendPaceDelayMs({ isImage: true, lastSendFinishedAt: 10_000, now: 10_000, random: () => 0.9999 }), 2500);
     // Image sent after >= 2.5s gap -> 0ms extra wait.
     assert.equal(computeSendPaceDelayMs({ isImage: true, lastSendFinishedAt: 10_000, now: 12_600, random: () => 0.9999 }), 0);
+});
+
+test('createImageIntervalGate enforces random 1~2 minute cooldown between Douyin image sends', () => {
+    let clock = 500_000;
+    let randVal = 0;
+    const gate = createImageIntervalGate({
+        now: () => clock,
+        random: () => randVal,
+        rangeMs: () => ({ minMs: 60_000, maxMs: 120_000 }),
+    });
+    assert.equal(gate.check().allowed, true);
+
+    // First image records minimum 60s when random=0.
+    const first = gate.record();
+    assert.equal(first.gapMs, 60_000);
+    assert.equal(gate.check().allowed, false);
+    assert.equal(gate.check().remainingMs, 60_000);
+
+    clock += 59_999;
+    assert.equal(gate.check().allowed, false);
+    clock += 1;
+    assert.equal(gate.check().allowed, true);
+
+    // Second image records maximum 120s when random~1, and baseTime supports post-7523 offset.
+    randVal = 0.99999;
+    const second = gate.record(clock + 120_000);
+    assert.equal(second.gapMs, 120_000);
+    assert.equal(gate.check().remainingMs, 240_000);
+
+    clock += 240_000;
+    assert.equal(gate.check().allowed, true);
 });

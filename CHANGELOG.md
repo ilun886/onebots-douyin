@@ -2,6 +2,14 @@
 
 ## 2026-12-30
 
+### 抖音发图 1~2 分钟随机间隔节流
+
+- **抖音发图冷却门 (`src/route.mjs`, `src/install-manager-hook.mjs`)**：
+  - 新增 `createImageIntervalGate()`：两次抖音发图之间强制保留 **`1 ~ 2 分钟`** 随机间隔（默认 `60s ~ 120s`，支持 `DOUYIN_IMAGE_MIN_INTERVAL_MS` / `DOUYIN_IMAGE_MAX_INTERVAL_MS` 配置），冷却期内跳过多余表情图并静默放行后续文字，避免频繁发图撞 `7523` 且完全不影响 QQ 表情包频率。
+  - 触发发图 `7523` 时同步把下一次允许发图时间延后至 2 分钟冷静期结束后的 `1 ~ 2 分钟`，避免解封瞬间被主动表情工具抢跑再次触发限流。
+- **单元测试 (`test/routing.test.mjs`)**：
+  - 新增发图 `1 ~ 2 分钟` 冷却门单测（共 22 项全部通过）。
+
 ### 7523 固定 2 分钟自动恢复与发图/连发随机缓冲
 
 - **`7523` 固定 2 分钟自动冷静恢复 (`src/route.mjs`, `src/install-manager-hook.mjs`)**：
