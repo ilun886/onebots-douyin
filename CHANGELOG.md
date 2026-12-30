@@ -1,5 +1,18 @@
 # 更新记录
 
+## 2026-12-30
+
+### 入站引用回复、收藏表情识图与空回显过滤修复
+
+- **过滤冗余 `message.update` 通知 (`src/adapter-patch.mjs`, `src/route.mjs`)**：
+  - 补丁同步接管 `sdk.on("notice")` 并导出 `allowIncomingNotice()`，丢弃抖音内部同步回执事件 `message.update` 以及非白名单会话通知，彻底消除空内容事件刷屏与长期记忆污染。
+- **规范化引用回复消息段 (`src/route.mjs`)**：
+  - `prepareIncomingMessage()` 将 `@onebots/adapter-douyin` 输出的 `{ type: "reply", data: { message_id } }` 规范化为标准 OneBot v11 `data.id`，并解析 `referenceInfo.hint` 透传被引用人昵称与原话；若无合法数字 ID 则降级为纯文本引用，彻底解决 AstrBot 报 `Reply.id` 缺失丢消息问题。
+- **支持抖音收藏表情包识图与安全降级 (`src/image.mjs`, `src/route.mjs`)**：
+  - `imageMime()` 补充识别 `GIF87a`/`GIF89a`；新增 `decodeIncomingEmojiImage()` 从 `msgType=5` 原始 JSON 的 `url.url_list` 安全下载 `.douyinpic.com` 表情图转 `data:` URI 交给大模型识图；无直链的裸路径（如 `ies.fe.effect/...`）优雅降级为 `[表情]` 文本，消除 `FileNotFoundError`。
+- **单元测试 (`test/adapter-loader.test.mjs`, `test/routing.test.mjs`)**：
+  - 补齐 `notice` 拦截、`reply` 规范化/降级与收藏表情解析单测（共 19 项全部通过）。
+
 ## 2026-12-29
 
 ### 图片提交弹窗兜底加固与安全重试

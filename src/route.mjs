@@ -12,7 +12,7 @@ import {
     submitImage,
     submitText,
 } from './browser.mjs';
-import { decodeIncomingImage, decodeOutgoingImage } from './image.mjs';
+import { decodeIncomingEmojiImage, decodeIncomingImage, decodeOutgoingImage } from './image.mjs';
 
 export { isolatedAccountDir } from './adapter-patch.mjs';
 
@@ -408,15 +408,107 @@ export function startGroupBrowser(account, runtime) {
     console.info('[douyin-web] On-demand browser mode active (no idle Chromium, no background polling)');
 }
 
+function parseReferenceHint(rawEvent) {
+    const rawHint = rawEvent?.referenceInfo?.hint;
+    let hint = rawHint;
+    if (typeof rawHint === 'string') {
+        try {
+            hint = JSON.parse(rawHint);
+        } catch {
+            hint = null;
+        }
+    }
+    if (!hint || typeof hint !== 'object') return { nickname: '', text: '' };
+    const nickname = typeof hint.nickname === 'string' ? hint.nickname.trim() : '';
+    let text = typeof hint.content === 'string' ? hint.content.trim() : '';
+    if (!text && typeof hint.refmsg_content === 'string') {
+        try {
+            const ref = JSON.parse(hint.refmsg_content);
+            if (typeof ref?.text === 'string') text = ref.text.trim();
+        } catch {
+            // Ignore malformed nested refmsg_content.
+        }
+    }
+    return { nickname, text };
+}
+
+function normalizeReplySegment(segment, rawEvent) {
+    const data = segment.data ?? {};
+    const idObj = data.id ?? data.message_id;
+    const rawId = (idObj && typeof idObj === 'object')
+        ? (idObj.number ?? idObj.string ?? '')
+        : (idObj ?? '');
+    const idStr = String(rawId).trim();
+    const { nickname, text } = parseReferenceHint(rawEvent);
+    if (/^-?\d+$/.test(idStr)) {
+        return {
+            type: 'reply',
+            data: {
+                id: idStr,
+                ...(nickname ? { sender_nickname: nickname } : {}),
+                ...(text ? { message_str: text, text } : {}),
+            },
+        };
+    }
+    if (text) {
+        return {
+            type: 'text',
+            data: { text: nickname ? `[引用 ${nickname}: ${text}] ` : `[引用: ${text}] ` },
+        };
+    }
+    return null;
+}
+
+export async function allowIncomingNotice(account, event) {
+    try {
+        if (event?.type === 'message.update') return false;
+        if (account !== isolatedAlias()) return true;
+        const settings = await readRoute();
+        if (!settings || settings.enabled !== true || settings.account !== account) return false;
+        const isGroup = event?.conversationType === 2 || Boolean(event?.group?.groupId);
+        const thread = String(event?.conversationId ?? event?.group?.groupId ?? '').trim();
+        const peerUid = String(event?.peerUid ?? event?.message?.senderUid ?? '').trim();
+        if (!thread && !peerUid) return false;
+        return permitsMessage(
+            settings,
+            account,
+            isGroup ? (thread || null) : null,
+            isGroup ? 'group' : 'private',
+            isGroup ? null : (peerUid || null),
+        );
+    } catch (error) {
+        console.warn('[douyin-web] Incoming notice check failed:', error?.message || error);
+        return false;
+    }
+}
+
 export async function prepareIncomingMessage(account, event) {
     if (account !== isolatedAlias() || !Array.isArray(event.message)) return event;
-    const message = await Promise.all(event.message.map(async segment => {
-        if (segment.type !== 'image' || !segment.data?.douyin?.skey) return segment;
-        const image = await decodeIncomingImage(segment.data.douyin);
-        if (!image) return { type: 'text', data: { text: '[图片暂时无法读取]' } };
-        return { type: 'image', data: { file: image, url: image } };
+    const mapped = await Promise.all(event.message.map(async segment => {
+        if (!segment || typeof segment !== 'object') return segment;
+        if (segment.type === 'reply') {
+            return normalizeReplySegment(segment, event.raw_event);
+        }
+        if (segment.type === 'image') {
+            if (segment.data?.douyin?.skey) {
+                const image = await decodeIncomingImage(segment.data.douyin);
+                if (!image) return { type: 'text', data: { text: '[图片暂时无法读取]' } };
+                return { type: 'image', data: { file: image, url: image } };
+            }
+            const rawFile = typeof segment.data?.file === 'string' ? segment.data.file.trim() : '';
+            if (!rawFile || !/^(https?:\/\/|data:|base64:\/\/)/i.test(rawFile)) {
+                const emojiImg = await decodeIncomingEmojiImage(
+                    event.raw_event?.rawContent ?? event.raw_event?.content,
+                );
+                if (emojiImg) {
+                    return { type: 'image', data: { file: emojiImg, url: emojiImg } };
+                }
+                return { type: 'text', data: { text: '[表情]' } };
+            }
+        }
+        return segment;
     }));
-    return { ...event, message };
+    return { ...event, message: mapped.filter(Boolean) };
 }
 
 export function findAllowedTarget(settings, { sceneType = 'group', thread = null, peerUid = null } = {}) {

@@ -9,7 +9,7 @@ import { isolatedAccountDir, patchAdapter } from '../src/adapter-patch.mjs';
 import { decodeOutgoingImage } from '../src/image.mjs';
 import { classifyReceipt, openReceipts } from '../src/receipt.mjs';
 import { classifyText } from '../src/text.mjs';
-import { applyOutgoingPrefix, buildSelfEchoEvent, createCircuitBreaker, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, receiptPollDelay, withTimeout } from '../src/route.mjs';
+import { applyOutgoingPrefix, allowIncomingNotice, buildSelfEchoEvent, createCircuitBreaker, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, prepareIncomingMessage, receiptPollDelay, withTimeout } from '../src/route.mjs';
 
 process.env.DOUYIN_ISOLATED_ACCOUNT = 'personal';
 
@@ -309,4 +309,75 @@ test('circuit breaker trips on risk control / need login and stays open until re
     breaker.reset();
     assert.equal(breaker.isOpen(), false);
     assert.equal(breaker.status().reason, null);
+});
+
+test('allowIncomingNotice blocks message.update echoes and non-whitelisted notices', async () => {
+    assert.equal(await allowIncomingNotice('personal', { type: 'message.update', conversationType: 2, conversationId: 'group-a' }), false);
+    assert.equal(await allowIncomingNotice('old', { type: 'message.update', conversationType: 2, conversationId: 'group-a' }), false);
+    assert.equal(await allowIncomingNotice('old', { type: 'group.member-increase', conversationType: 2, conversationId: 'group-b' }), true);
+});
+
+test('prepareIncomingMessage normalizes reply segments and degrades unresolvable emoji images', async () => {
+    const replyEvent = {
+        raw_event: {
+            referenceInfo: {
+                refMessageId: '7724953266019534336',
+                hint: JSON.stringify({ content: '朋友好玩', nickname: '不会拍的air' }),
+            },
+        },
+        message: [
+            { type: 'reply', data: { message_id: { number: 123456789, string: '7724953266019534336' } } },
+            { type: 'text', data: { text: '真的吗' } },
+        ],
+    };
+    const out = await prepareIncomingMessage('personal', replyEvent);
+    assert.deepEqual(out.message, [
+        { type: 'reply', data: { id: '123456789', sender_nickname: '不会拍的air', message_str: '朋友好玩', text: '朋友好玩' } },
+        { type: 'text', data: { text: '真的吗' } },
+    ]);
+
+    const brokenReplyEvent = {
+        raw_event: {
+            referenceInfo: { hint: JSON.stringify({ content: '原话', nickname: '测试' }) },
+        },
+        message: [
+            { type: 'reply', data: { message_id: 'not-a-number' } },
+            { type: 'text', data: { text: '回复' } },
+        ],
+    };
+    const outBroken = await prepareIncomingMessage('personal', brokenReplyEvent);
+    assert.deepEqual(outBroken.message, [
+        { type: 'text', data: { text: '[引用 测试: 原话] ' } },
+        { type: 'text', data: { text: '回复' } },
+    ]);
+
+    const bareEmojiEvent = {
+        raw_event: { rawContent: JSON.stringify({ url: { uri: 'ies.fe.effect/abc123' } }) },
+        message: [{ type: 'image', data: { file: 'ies.fe.effect/abc123', emoji: true } }],
+    };
+    const outEmoji = await prepareIncomingMessage('personal', bareEmojiEvent);
+    assert.deepEqual(outEmoji.message, [{ type: 'text', data: { text: '[表情]' } }]);
+
+    const origFetch = globalThis.fetch;
+    try {
+        const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0]);
+        const stickerUrl = 'https://p26-sign.douyinpic.com/obj/tos-cn-o-0812/test-sticker';
+        globalThis.fetch = async url => {
+            assert.equal(url.href, stickerUrl);
+            return new Response(png);
+        };
+        const stickerEvent = {
+            raw_event: {
+                rawContent: JSON.stringify({
+                    url: { uri: 'tos-cn-o-0812/test-sticker', url_list: [stickerUrl] },
+                }),
+            },
+            message: [{ type: 'image', data: { file: 'tos-cn-o-0812/test-sticker', emoji: true } }],
+        };
+        const outSticker = await prepareIncomingMessage('personal', stickerEvent);
+        const expected = `data:image/png;base64,${png.toString('base64')}`;
+        assert.deepEqual(outSticker.message, [{ type: 'image', data: { file: expected, url: expected } }]);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
 });

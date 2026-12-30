@@ -66,6 +66,8 @@ function imageMime(bytes) {
     if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') {
         return 'image/webp';
     }
+    const gifHeader = bytes.toString('ascii', 0, 6);
+    if (gifHeader === 'GIF87a' || gifHeader === 'GIF89a') return 'image/gif';
     return null;
 }
 
@@ -105,6 +107,46 @@ export async function decodeIncomingImage(image) {
             if (mime) return `data:${mime};base64,${bytes.toString('base64')}`;
         } catch {
             // Signed URLs and individual renditions can expire independently.
+        }
+    }
+    return null;
+}
+
+export async function decodeIncomingEmojiImage(rawContent) {
+    let parsed = rawContent;
+    if (typeof rawContent === 'string') {
+        try {
+            parsed = JSON.parse(rawContent);
+        } catch {
+            return null;
+        }
+    }
+    if (!parsed || typeof parsed !== 'object') return null;
+    const candidates = new Set();
+    const addUrls = list => {
+        if (Array.isArray(list)) {
+            for (const item of list) {
+                if (typeof item === 'string' && item.startsWith('https://')) candidates.add(item);
+            }
+        }
+    };
+    addUrls(parsed.url?.url_list);
+    addUrls(parsed.static_url?.url_list);
+    addUrls(parsed.animate_url?.url_list);
+    if (typeof parsed.url === 'string' && parsed.url.startsWith('https://')) {
+        candidates.add(parsed.url);
+    }
+    if (!candidates.size) return null;
+    const signal = AbortSignal.timeout(4500);
+    for (const url of candidates) {
+        if (signal.aborted) break;
+        try {
+            const bytes = await downloadImage(url, signal);
+            if (!bytes || !bytes.length) continue;
+            const mime = imageMime(bytes);
+            if (mime) return `data:${mime};base64,${bytes.toString('base64')}`;
+        } catch {
+            // Try next candidate URL.
         }
     }
     return null;

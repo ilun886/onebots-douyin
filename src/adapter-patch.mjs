@@ -3,6 +3,12 @@ import { join } from 'node:path';
 const ADAPTER_VERSION = '1.0.1';
 const ACCOUNT_FACTORY = '        const client = createClient({ dataDir: this.dataDir, autoLoad: false });';
 const RECEIVE_MESSAGE = '    sdk.on("message", event => account.dispatchAwaited(projectDouyinMessage(event, projection())));';
+const RECEIVE_NOTICE = [
+    '    sdk.on("notice", event => {',
+    '        const projected = projectDouyinNotice(event, projection());',
+    '        return projected ? account.dispatchAwaited(projected) : undefined;',
+    '    });',
+].join('\n');
 const SEND_MESSAGE = '    async sendMessage(uin, params) {\n';
 
 export function isolatedAccountDir(sharedDir, account, isolatedAccount) {
@@ -17,9 +23,10 @@ export function patchAdapter(file, source, version, routeUrl) {
     if (version !== ADAPTER_VERSION) {
         throw new Error('Unsupported @onebots/adapter-douyin version: ' + version);
     }
-    const importLine = 'import { allowIncoming, isolatedAccountDir, prepareIncomingMessage, startGroupBrowser, trySendGroupMessage } from ' + JSON.stringify(routeUrl) + ';\n';
+    const importLine = 'import { allowIncoming, allowIncomingNotice, isolatedAccountDir, prepareIncomingMessage, startGroupBrowser, trySendGroupMessage } from ' + JSON.stringify(routeUrl) + ';\n';
     if (file === 'account.js' && source.split(ACCOUNT_FACTORY).length === 2
-        && source.split(RECEIVE_MESSAGE).length === 2) {
+        && source.split(RECEIVE_MESSAGE).length === 2
+        && source.split(RECEIVE_NOTICE).length === 2) {
         return importLine + source.replace(ACCOUNT_FACTORY, [
             '        const dataDir = isolatedAccountDir(this.dataDir, config.account_id, process.env.DOUYIN_ISOLATED_ACCOUNT);',
             '        const client = createClient({ dataDir, autoLoad: false });',
@@ -36,6 +43,17 @@ export function patchAdapter(file, source, version, routeUrl) {
             '            }',
             '        } catch (error) {',
             '            console.warn("[douyin-web] Incoming message handler failed:", error?.message || error);',
+            '        }',
+            '    });',
+        ].join('\n')).replace(RECEIVE_NOTICE, [
+            '    sdk.on("notice", async event => {',
+            '        try {',
+            '            if (await allowIncomingNotice(String(accountId), event)) {',
+            '                const projected = projectDouyinNotice(event, projection());',
+            '                if (projected) await account.dispatchAwaited(projected);',
+            '            }',
+            '        } catch (error) {',
+            '            console.warn("[douyin-web] Incoming notice handler failed:", error?.message || error);',
             '        }',
             '    });',
         ].join('\n'));

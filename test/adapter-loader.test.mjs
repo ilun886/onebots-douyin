@@ -24,6 +24,7 @@ test('the Node loader patches the installed adapter entrypoints without writing 
         writeFileSync(join(lib, 'account.js'), [
             'const createClient = options => options;',
             'const projectDouyinMessage = event => event;',
+            'const projectDouyinNotice = event => event;',
             'const projection = () => ({});',
             'export class Factory {',
             '    dataDir = "shared";',
@@ -34,6 +35,10 @@ test('the Node loader patches the installed adapter entrypoints without writing 
             '}',
             'export function wire(sdk, account, accountId) {',
             '    sdk.on("message", event => account.dispatchAwaited(projectDouyinMessage(event, projection())));',
+            '    sdk.on("notice", event => {',
+            '        const projected = projectDouyinNotice(event, projection());',
+            '        return projected ? account.dispatchAwaited(projected) : undefined;',
+            '    });',
             '}',
         ].join('\n'));
         const entry = join(dir, 'probe.mjs');
@@ -58,6 +63,8 @@ test('the Node loader patches the installed adapter entrypoints without writing 
             '    accountName: "test", publicId: "test", senderUid: "1", group: "group-a", groupMarker: "marker" }));',
             'sdk.emit("message", { threadId: "group-a", isGroup: true });',
             'sdk.emit("message", { threadId: "group-b", isGroup: true });',
+            'sdk.emit("notice", { type: "message.update", conversationType: 2, conversationId: "group-a" });',
+            'sdk.emit("notice", { type: "group.member-increase", conversationType: 2, conversationId: "group-b" });',
             'await sleep(50);',
             'assert.deepEqual(received.map(e => e.threadId), ["group-a"]);',
             'const key = Buffer.alloc(32, 1);',
