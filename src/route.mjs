@@ -25,6 +25,7 @@ const defaultIdleTimeoutMs = 12 * 60 * 1000;
 const defaultRestrictedCooldownMs = 2 * 60 * 1000;
 const defaultImageMinIntervalMs = 60 * 1000;
 const defaultImageMaxIntervalMs = 120 * 1000;
+const defaultImage7523CooldownMs = 10 * 60 * 1000;
 const sendPaceMinMs = 1500;
 const sendPaceMaxMs = 2500;
 const receiptPollDelaysMs = [50, 80, 120, 180, 250, 400];
@@ -50,6 +51,11 @@ function getImageIntervalRangeMs() {
     return { minMs, maxMs };
 }
 
+function getImage7523CooldownMs() {
+    const raw = Number(process.env.DOUYIN_IMAGE_7523_COOLDOWN_MS);
+    return Number.isFinite(raw) && raw >= 5 * 1000 ? raw : defaultImage7523CooldownMs;
+}
+
 export function createImageIntervalGate({
     now = () => Date.now(),
     random = Math.random,
@@ -65,6 +71,11 @@ export function createImageIntervalGate({
             const { minMs, maxMs } = rangeMs();
             const r = Math.min(1, Math.max(0, Number(random()) || 0));
             const gapMs = minMs + Math.floor(r * (maxMs - minMs + 1));
+            nextAllowedAt = Math.max(nextAllowedAt, baseTime + gapMs);
+            return { nextAllowedAt, gapMs };
+        },
+        cooldown(durationMs, baseTime = now()) {
+            const gapMs = Math.max(0, Number(durationMs) || 0);
             nextAllowedAt = Math.max(nextAllowedAt, baseTime + gapMs);
             return { nextAllowedAt, gapMs };
         },
@@ -593,6 +604,51 @@ export async function allowIncomingNotice(account, event) {
     }
 }
 
+export function formatDouyinShareMessage(rawEvent) {
+    if (!rawEvent || typeof rawEvent !== 'object') return '';
+    const msgType = Number(rawEvent.msgType);
+    const rawContent = rawEvent.rawContent ?? rawEvent.content;
+    let parsed = null;
+    if (rawContent && typeof rawContent === 'object') {
+        parsed = rawContent;
+    } else if (typeof rawContent === 'string' && rawContent.trim().startsWith('{')) {
+        try {
+            parsed = JSON.parse(rawContent);
+        } catch {
+            parsed = null;
+        }
+    }
+    if (!parsed || typeof parsed !== 'object') return '';
+
+    const aweType = Number(parsed.aweType);
+    if (msgType === 105 || aweType === 10500 || (typeof parsed.comment_id === 'string' && parsed.comment_id)) {
+        const videoTitle = typeof parsed.aweme_title === 'string'
+            ? parsed.aweme_title.replace(/\s+/g, ' ').trim() : '';
+        const commentUser = typeof parsed.comment_user_name === 'string'
+            ? parsed.comment_user_name.replace(/\s+/g, ' ').trim() : '';
+        const commentText = typeof parsed.comment === 'string'
+            ? parsed.comment.replace(/\s+/g, ' ').trim() : '';
+        const meta = [
+            videoTitle ? `视频: ${videoTitle}` : '',
+            commentUser ? `评论者: ${commentUser}` : '',
+        ].filter(Boolean).join(', ');
+        const body = commentText || '[图片/表情评论]';
+        return meta ? `[分享抖音评论(${meta}): ${body}]` : `[分享抖音评论: ${body}]`;
+    }
+
+    if (msgType === 8 || msgType === 77 || (typeof parsed.content_title === 'string' && parsed.awemeType !== undefined)) {
+        const author = typeof parsed.content_name === 'string'
+            ? parsed.content_name.replace(/\s+/g, ' ').trim() : '';
+        const title = typeof parsed.content_title === 'string'
+            ? parsed.content_title.replace(/\s+/g, ' ').trim() : '';
+        const kind = msgType === 77 ? '分享抖音图文/视频' : '分享抖音视频';
+        const body = title || '无标题';
+        return author ? `[${kind}(作者: ${author}): ${body}]` : `[${kind}: ${body}]`;
+    }
+
+    return '';
+}
+
 export async function prepareIncomingMessage(account, event, options = {}) {
     if (account !== isolatedAlias() || !Array.isArray(event.message)) return event;
     let aliasMap = {};
@@ -621,6 +677,15 @@ export async function prepareIncomingMessage(account, event, options = {}) {
                 sender = { ...sender, name: resolved };
             }
         }
+    }
+
+    const shareSummary = formatDouyinShareMessage(event.raw_event);
+    if (shareSummary) {
+        return {
+            ...event,
+            ...(sender !== event.sender ? { sender } : {}),
+            message: [{ type: 'text', data: { text: shareSummary } }],
+        };
     }
 
     const mapped = await Promise.all(event.message.map(async segment => {
@@ -892,10 +957,18 @@ async function sendViaBrowser(route, target, text, image) {
                         const probe = receipts.findImage(digest, checkStart, baseline, target.thread);
                         if (probe.state === 'restricted') {
                             selfTracker.markBotSent(probe.id, inFlightToken);
+                            inFlightToken = null;
                             const shot = await captureBlockerScreenshot(page, 'last-7523.png');
-                            const cb = circuitBreaker.trip('7523_RESTRICTED', shot);
-                            imageIntervalGate.record(cb.cooldownUntil ?? Date.now());
-                            throw new Error('group_visibility_restricted');
+                            const cooldownMs = getImage7523CooldownMs();
+                            const cd = imageIntervalGate.cooldown(cooldownMs);
+                            console.warn('[douyin-web] Image 7523 restricted; pausing images only (plain text unaffected):', {
+                                target: target.name,
+                                cooldownMs: cd.gapMs,
+                                resumeImagesAt: new Date(cd.nextAllowedAt).toISOString(),
+                                screenshot: shot,
+                            });
+                            touchIdleTimer();
+                            throw Object.assign(new Error('group_visibility_restricted'), { keepSession: true });
                         }
                         if (probe.state === 'accepted') {
                             selfTracker.markBotSent(probe.id, inFlightToken);
@@ -935,11 +1008,23 @@ async function sendViaBrowser(route, target, text, image) {
                 : receipts.find(text, submittedAt, baseline, target.thread);
             if (result.state === 'restricted') {
                 selfTracker.markBotSent(result.id, inFlightToken);
+                inFlightToken = null;
                 const shot = browserSession?.page
                     ? await captureBlockerScreenshot(browserSession.page, 'last-7523.png')
                     : null;
-                const cb = circuitBreaker.trip('7523_RESTRICTED', shot);
-                if (image) imageIntervalGate.record(cb.cooldownUntil ?? Date.now());
+                if (image) {
+                    const cooldownMs = getImage7523CooldownMs();
+                    const cd = imageIntervalGate.cooldown(cooldownMs);
+                    console.warn('[douyin-web] Image 7523 restricted; pausing images only (plain text unaffected):', {
+                        target: target.name,
+                        cooldownMs: cd.gapMs,
+                        resumeImagesAt: new Date(cd.nextAllowedAt).toISOString(),
+                        screenshot: shot,
+                    });
+                    touchIdleTimer();
+                    throw Object.assign(new Error('group_visibility_restricted'), { keepSession: true });
+                }
+                circuitBreaker.trip('7523_RESTRICTED', shot);
                 throw new Error('group_visibility_restricted');
             }
             if (result.state === 'accepted') {
@@ -982,7 +1067,7 @@ async function sendViaBrowser(route, target, text, image) {
         throw new Error('group_delivery_unknown');
     } catch (error) {
         if (inFlightToken) selfTracker.releaseToken(inFlightToken);
-        closeSession();
+        if (!error?.keepSession) closeSession();
         throw error;
     } finally {
         receipts?.close();

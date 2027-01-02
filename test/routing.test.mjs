@@ -9,7 +9,7 @@ import { isolatedAccountDir, patchAdapter } from '../src/adapter-patch.mjs';
 import { decodeOutgoingImage } from '../src/image.mjs';
 import { classifyReceipt, openReceipts } from '../src/receipt.mjs';
 import { classifyText } from '../src/text.mjs';
-import { applyOutgoingPrefix, allowIncomingNotice, buildSelfEchoEvent, computeSendPaceDelayMs, createCircuitBreaker, createImageIntervalGate, createSelfEchoTracker, matchesTriggerKeywords, permitsMessage, prepareIncomingMessage, receiptPollDelay, resolveUserAlias, withTimeout } from '../src/route.mjs';
+import { applyOutgoingPrefix, allowIncomingNotice, buildSelfEchoEvent, computeSendPaceDelayMs, createCircuitBreaker, createImageIntervalGate, createSelfEchoTracker, formatDouyinShareMessage, matchesTriggerKeywords, permitsMessage, prepareIncomingMessage, receiptPollDelay, resolveUserAlias, withTimeout } from '../src/route.mjs';
 
 process.env.DOUYIN_ISOLATED_ACCOUNT = 'personal';
 
@@ -37,12 +37,13 @@ test('routing hooks reject unsupported adapters and unexpected source', () => {
     assert.match(patched, /await trySendGroupMessage/);
 });
 
-test('cloud sending accepts one short plain-text segment', () => {
+test('cloud sending accepts one short plain-text segment and normalizes inline newlines', () => {
     const text = value => ({ type: 'text', data: { text: value } });
     assert.equal(classifyText([text('你好')]), '你好');
     assert.equal(classifyText([text('  你好\u00A0 ')]), '你好');
-    assert.throws(() => classifyText([text('第一行\n第二行')]));
-    assert.throws(() => classifyText([text('你好\n')]));
+    assert.equal(classifyText([text('第一行\n\n第二行')]), '第一行 第二行');
+    assert.equal(classifyText([text('你好\n')]), '你好');
+    assert.throws(() => classifyText([text('   \n  ')]));
     assert.throws(() => classifyText([text('x'.repeat(501))]));
     assert.throws(() => classifyText([text(''), { type: 'image' }]));
     assert.throws(() => classifyText('你好'));
@@ -492,4 +493,72 @@ test('prepareIncomingMessage maps numeric sender names and @ mention targets via
     };
     const outUnknown = await prepareIncomingMessage('personal', unknownEvent, { aliases });
     assert.equal(outUnknown.sender.name, '888888888');
+});
+
+test('formatDouyinShareMessage and prepareIncomingMessage label shared videos and comments cleanly', async () => {
+    const videoRaw = {
+        msgType: 8,
+        rawContent: JSON.stringify({
+            aweType: 800,
+            awemeType: 0,
+            content_name: '用户61983349538',
+            content_title: '这个就是我呀，太肥了然后被卡住了。#兔子',
+        }),
+    };
+    assert.equal(
+        formatDouyinShareMessage(videoRaw),
+        '[分享抖音视频(作者: 用户61983349538): 这个就是我呀，太肥了然后被卡住了。#兔子]',
+    );
+
+    const photoRaw = {
+        msgType: 77,
+        rawContent: JSON.stringify({
+            aweType: 0,
+            awemeType: 68,
+            content_name: '梓川雪',
+            content_title: '给我个游戏搭子吧#q版流萤',
+        }),
+    };
+    assert.equal(
+        formatDouyinShareMessage(photoRaw),
+        '[分享抖音图文/视频(作者: 梓川雪): 给我个游戏搭子吧#q版流萤]',
+    );
+
+    const commentRaw = {
+        msgType: 105,
+        senderUid: '2577669953961165',
+        rawContent: JSON.stringify({
+            aweType: 10500,
+            aweme_title: '这就是恋爱的感觉嘛',
+            comment_user_name: '禾呈.',
+            comment: '',
+            comment_id: '7725747731721880377',
+        }),
+    };
+    const outComment = await prepareIncomingMessage(
+        'personal',
+        {
+            raw_event: commentRaw,
+            sender: { id: { source: '2577669953961165', number: 22185973363 }, name: '2577669953961165' },
+            message: [{ type: 'text', data: { text: commentRaw.rawContent } }],
+        },
+        { aliases: { '2577669953961165': '秋雨' } },
+    );
+    assert.equal(outComment.sender.name, '秋雨');
+    assert.deepEqual(outComment.message, [
+        { type: 'text', data: { text: '[分享抖音评论(视频: 这就是恋爱的感觉嘛, 评论者: 禾呈.): [图片/表情评论]]' } },
+    ]);
+});
+
+test('imageIntervalGate supports dedicated 10m cooldown after image 7523 without affecting text', () => {
+    let clock = 1_000_000;
+    const gate = createImageIntervalGate({ now: () => clock });
+    const cd = gate.cooldown(600_000);
+    assert.equal(cd.gapMs, 600_000);
+    assert.equal(gate.check().allowed, false);
+    assert.equal(gate.check().remainingMs, 600_000);
+    clock += 599_999;
+    assert.equal(gate.check().allowed, false);
+    clock += 1;
+    assert.equal(gate.check().allowed, true);
 });

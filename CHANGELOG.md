@@ -1,5 +1,18 @@
 # 更新记录
 
+## 2027-01-02
+
+### 分享视频/评论卡片识别、图文分离 7523 熔断与换行容错
+
+- **抖音分享卡片清晰标注 (`src/route.mjs`)**：
+  - 新增 `formatDouyinShareMessage()`，在 `prepareIncomingMessage()` 中识别 `msgType = 8 / 77`（分享抖音视频/图文）与 `msgType = 105` / `aweType = 10500`（分享抖音评论），自动提取原作者、视频标题与评论内容格式化为 `[分享抖音视频(作者: ...): ...]` / `[分享抖音评论(...): ...]`，避免大模型把转发视频当成用户手打文本并消除原始 JSON 刷屏。
+- **图文分离 `7523` 熔断 (`src/route.mjs`, `src/install-manager-hook.mjs`)**：
+  - 图片/表情发送命中 `7523`（`restricted`）时，不再触发全局熔断或关闭浏览器，改为仅暂停发图 **10 分钟**（支持 `DOUYIN_IMAGE_7523_COOLDOWN_MS` 配置），确保纯文字聊天全程畅通无阻；仅纯文字命中 `7523` 时走 2 分钟全局冷静，`RISK_CONTROL` / `NEED_LOGIN` 维持永久硬熔断。
+- **单段文本换行容错 (`src/text.mjs`)**：
+  - `normalizeText()` 将偶发段内 `\r\n` 温和规整为单空格，避免因模型输出 `\n\n……` 触发 `cloud_group_requires_single_text_segment` 导致丢句。
+- **单元测试 (`test/routing.test.mjs`)**：
+  - 新增分享视频/评论格式化、发图独立 10 分钟 `7523` 冷却与单段换行规整单测（共 25 项全部通过）。
+
 ## 2026-12-30
 
 ### 抖音群友昵称映射与 `@` 名称补全
